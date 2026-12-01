@@ -5,6 +5,18 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### A picture in a chat is read once, not on every turn (Qwen3.6)
+
+A chat that kept a screenshot in its history paid for it again on every turn: the vision tower ran on the CPU each time
+(611-689 s for a 72 x 120-patch screenshot, with the card full) and the picture marked the held state as unreusable, so the whole
+conversation (113K tokens) was read again as well. A Claude Code chat with one pasted screenshot took 6 to 16 minutes a turn, and its
+retries timed out at the router's 300 s queue limit (429) and piled up.
+
+The engine now names a picture by a hash of its patches and grid and keeps its tower rows (`Q36_VIS_CACHE`, 4 pictures) and the state
+built over it: a prompt that brings the same picture reuses the held prefix or the prompt-end snapshot and reads only what is new
+(`Q36_VIS_REUSE=0` keeps the old rule). Another picture, or the same bytes at another grid, gets neither. The first reading of a new
+picture still runs the tower on the CPU. [docs/qwen36.md](docs/qwen36.md)
+
 ### The model card says how long its context is
 
 `GET /v1/models` carries `context_length` (tokens) for Gemma 4 and Qwen3.6/Qwen3-Coder: the engines announce `ctx=` in their CAPS line.

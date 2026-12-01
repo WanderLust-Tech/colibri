@@ -14,11 +14,13 @@ import json
 import os
 import struct
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent.parent
-ENGINE = HERE / "qwen36"
+ENGINE = (Path(os.environ["QWEN36_ENGINE"]) if os.environ.get("QWEN36_ENGINE")
+          else HERE / ("qwen36.exe" if os.name == "nt" else "qwen36"))
 FIXTURE = os.environ.get("QWEN36_VL_TINY")
 REF = os.environ.get("QWEN36_VL_REF")
 IMAGE_PAD, START, END = b"<|image_pad|>", b"<|vision_start|>", b"<|vision_end|>"
@@ -53,16 +55,20 @@ class Qwen36VisionServe(unittest.TestCase):
         cls.ref = json.loads(Path(REF).read_text())
         cls.tokenizer = json.loads((Path(FIXTURE) / "tokenizer.json").read_text())
 
-    def start(self, snap, slots=1):
+    def start(self, snap, slots=1, extra=None, log=None):
+        """`extra`: more environment for the engine; `log`: a file for its stderr."""
         env = dict(os.environ, SNAP=str(snap), SERVE="1", COLI_DENSE_I8="0",
-                   OMP_NUM_THREADS="2", COLI_NO_OMP_TUNE="1", KV_SLOTS=str(slots))
+                   OMP_NUM_THREADS="2", COLI_NO_OMP_TUNE="1", KV_SLOTS=str(slots), **(extra or {}))
+        err = open(log, "wb") if log else subprocess.DEVNULL
         p = subprocess.Popen([str(ENGINE), "1", "8"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                             stderr=subprocess.DEVNULL, env=env)
+                             stderr=err, env=env)
         def stop():
             p.kill()
             p.wait()
             p.stdin.close()
             p.stdout.close()
+            if log:
+                err.close()
         self.addCleanup(stop)
         while b"READY" not in p.stdout.readline():
             pass
@@ -142,6 +148,122 @@ class Qwen36VisionServe(unittest.TestCase):
         self.assertEqual(got["m1"], want)
         self.assertEqual(got["m0"], alone[0])
         self.assertEqual(got["m2"], alone[1])
+
+    # ---- the same picture, turn after turn (a chat resends its screenshot every time) ----
+
+    def log_file(self):
+        f = tempfile.NamedTemporaryFile(suffix=".log", delete=False)
+        f.close()
+        self.addCleanup(os.unlink, f.name)
+        return f.name
+
+    def picture_chat(self, extra=None, first_new=1):
+        """The conversation: a turn with the picture, then the same prompt grown by a few bytes with the
+        same picture. Returns the warm engine, what a cold engine answers to the grown prompt, what the
+        warm one answered, and the warm engine's stderr file."""
+        image = self.ref["image"]
+        grid = (image["grid_h"], image["grid_w"])
+        prompt = self.prompt()
+        longer = prompt + bytes([7, 8, 9])
+        cold = self.start(FIXTURE)
+        verdict, want = self.turn(cold, "w", longer, image["patches"], grid)
+        self.assertTrue(verdict.startswith("DONE"), verdict)
+        log = self.log_file()
+        p = self.start(FIXTURE, extra=dict({"COLI_PREFIX_LOG": "1"}, **(extra or {})), log=log)
+        verdict, _ = self.turn(p, "a", prompt, image["patches"], grid, max_new=first_new)
+        self.assertTrue(verdict.startswith("DONE"), verdict)
+        verdict, got = self.turn(p, "b", longer, image["patches"], grid)
+        self.assertTrue(verdict.startswith("DONE"), verdict)
+        return p, want, got, log
+
+    def test_the_same_picture_is_read_once_and_its_state_reused(self):
+        p, want, got, log = self.picture_chat()
+        self.assertEqual(got, want)                       # reuse changes the time and nothing else
+        err = Path(log).read_text(errors="replace")
+        self.assertEqual(err.count("the tower"), 1, err)  # the second turn did not run the tower again
+        self.assertIn("read before", err)
+        self.assertIn("[PREFIX] reusing", err)            # and read only what follows the held prompt
+
+    def test_the_prompt_end_snapshot_serves_a_picture_too(self):
+        """A reply of 16 tokens was fed back, so the next prompt diverges from the held state right
+        after the prompt: the snapshot at the prompt's end is what a chat resumes from."""
+        p, want, got, log = self.picture_chat(first_new=16)
+        self.assertEqual(got, want)
+        err = Path(log).read_text(errors="replace")
+        self.assertIn("resuming from the prompt-end snapshot", err)
+        self.assertEqual(err.count("the tower"), 1, err)
+
+    def test_another_picture_does_not_get_the_state_of_the_first(self):
+        image = self.ref["image"]
+        grid = (image["grid_h"], image["grid_w"])
+        other = [-v for v in image["patches"]]
+        longer = self.prompt() + bytes([7, 8, 9])
+        cold = self.start(FIXTURE)
+        _, want_first = self.turn(cold, "w", longer, image["patches"], grid)
+        cold = self.start(FIXTURE)
+        _, want_other = self.turn(cold, "w", longer, other, grid)
+        self.assertNotEqual(want_first, want_other)       # or this proves nothing
+        log = self.log_file()
+        p = self.start(FIXTURE, extra={"COLI_PREFIX_LOG": "1"}, log=log)
+        self.turn(p, "a", self.prompt(), image["patches"], grid, max_new=1)
+        _, got = self.turn(p, "b", longer, other, grid)
+        self.assertEqual(got, want_other)                 # not the first picture's answer
+        err = Path(log).read_text(errors="replace")
+        self.assertEqual(err.count("the tower"), 2, err)  # a picture never seen runs the tower
+        self.assertNotIn("[PREFIX] reusing", err)         # and the first picture's state is not its own
+
+    def test_the_same_patches_at_another_grid_are_another_picture(self):
+        """The tower's rows depend on the grid as much as on the bytes (the rope, the merge): the
+        hash that names a picture holds both, or a picture sent at 2 x 16 patches would get the rows
+        made for 4 x 8 (the same 8 tokens after the merge, the same bytes, another picture)."""
+        image = self.ref["image"]
+        grid = (image["grid_h"], image["grid_w"])
+        turned = (grid[0] // 2, grid[1] * 2)
+        prompt = self.prompt()
+        cold = self.start(FIXTURE)
+        _, want_first = self.turn(cold, "w", prompt, image["patches"], grid)
+        cold = self.start(FIXTURE)
+        _, want_turned = self.turn(cold, "w", prompt, image["patches"], turned)
+        self.assertNotEqual(want_first, want_turned)      # or this proves nothing
+        log = self.log_file()
+        p = self.start(FIXTURE, extra={"COLI_PREFIX_LOG": "1"}, log=log)
+        self.turn(p, "a", prompt, image["patches"], grid)
+        _, got = self.turn(p, "b", prompt, image["patches"], turned)
+        self.assertEqual(got, want_turned)
+        err = Path(log).read_text(errors="replace")
+        self.assertEqual(err.count("the tower"), 2, err)
+
+    def test_the_rows_outlive_a_text_turn_in_between(self):
+        image = self.ref["image"]
+        grid = (image["grid_h"], image["grid_w"])
+        longer = self.prompt() + bytes([7, 8, 9])
+        cold = self.start(FIXTURE)
+        _, want = self.turn(cold, "w", longer, image["patches"], grid)
+        log = self.log_file()
+        p = self.start(FIXTURE, extra={"COLI_PREFIX_LOG": "1"}, log=log)
+        self.turn(p, "a", self.prompt(), image["patches"], grid)
+        verdict, _ = self.turn(p, "t", bytes([3, 4, 5]))               # the held state is the text's now
+        self.assertTrue(verdict.startswith("DONE"), verdict)
+        _, got = self.turn(p, "b", longer, image["patches"], grid)
+        self.assertEqual(got, want)
+        err = Path(log).read_text(errors="replace")
+        self.assertEqual(err.count("the tower"), 1, err)               # the picture's rows were still held
+        self.assertIn("read before", err)
+
+    def test_the_old_rule_is_one_switch_away(self):
+        """Q36_VIS_REUSE=0: a state that holds a picture is not reused (the tower's rows still are)."""
+        p, want, got, log = self.picture_chat(extra={"Q36_VIS_REUSE": "0"})
+        self.assertEqual(got, want)
+        err = Path(log).read_text(errors="replace")
+        self.assertNotIn("[PREFIX] reusing", err)
+        self.assertIn("tainted", err)
+
+    def test_no_cache_runs_the_tower_every_turn(self):
+        p, want, got, log = self.picture_chat(extra={"Q36_VIS_CACHE": "0"})
+        self.assertEqual(got, want)
+        err = Path(log).read_text(errors="replace")
+        self.assertEqual(err.count("the tower"), 2, err)
+        self.assertNotIn("read before", err)
 
     def test_refusals(self):
         p = self.start(FIXTURE)

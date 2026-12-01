@@ -91,6 +91,8 @@ static int qwen36_max_ctx(void) {
 #include "idot.h"          /* integer dot kernels for the dense trunk (COLI_DENSE_IDOT, COLI_DENSE_BITS) */
 #include "qwen38_vision.h" /* the ViT: the same tower in Qwen3.5/3.6/3.8 (#1757) */
 #include "lfm3_vision.h"   /* LFM3-VL's tower and projector */
+#include "kv_image_key.h" /* a picture named by its content: the tower's rows and the held state are kept by it */
+#include "qwen36_vis_cache.h" /* the tower's rows for the pictures read lately */
 #include "qwen36_qpack.h"  /* optional MLX-affine qpack routed-expert path */
 #include "affine_quant.h"  /* MLX affine dense triples in model.safetensors */
 #ifdef COLI_METAL
@@ -1319,6 +1321,8 @@ typedef struct {
     Q38Vision vis; int vis_ready;
     Lfm3Vision lvis;
     float *vis_rows; int vis_rows_n;
+    uint64_t vis_hash;         /* the content hash of the picture the rows came from (kv_image_hash), 0 with none */
+    uint64_t kvp_vis_hash;     /* the picture the held state was last built over: set when it is marked tainted */
     int *vis_map, vis_map_len;
     int *mpos, mpos_len, rope_delta;
 #ifdef COLI_VULKAN
@@ -3770,6 +3774,20 @@ static void q36_vision_detach(Model *m) {
     free(m->vis_rows); free(m->vis_map); free(m->mpos);
     m->vis_rows = NULL; m->vis_map = NULL; m->mpos = NULL;
     m->vis_rows_n = m->vis_map_len = m->mpos_len = m->rope_delta = 0;
+    m->vis_hash = 0;
+}
+
+/* The tower's rows for the pictures read lately, by the picture's content hash (qwen36_vis_cache.h):
+ * a chat sends its screenshot again every turn, and the tower ran on it again each time (611-689 s on
+ * the CPU for a 72 x 120 patch picture). Q36_VIS_CACHE=<n> sets how many pictures are kept (default 4,
+ * 0 = none). */
+static VisCache g_q36_vc;
+static int q36_vc_slots(void) { return viscache_slots(getenv("Q36_VIS_CACHE"), 4); }
+static int q36_vc_get(uint64_t hash, int tokens, int hidden, float *out) {
+    return viscache_get(&g_q36_vc, q36_vc_slots(), hash, tokens, hidden, out);
+}
+static void q36_vc_put(uint64_t hash, int tokens, int hidden, const float *rows) {
+    viscache_put(&g_q36_vc, q36_vc_slots(), hash, tokens, hidden, rows);
 }
 
 /* Run the tower on one image and lay its rows and rope positions over the prompt
@@ -3809,13 +3827,22 @@ static int q36_vision_attach(Model *m, const float *patches, int grid_h, int gri
             return -1;
         }
     q36_vision_detach(m);
+    /* the picture's name: its patches and grid (the caller checked their size against the tower's) */
+    const uint64_t pic = kv_image_hash(patches,
+        (size_t)grid_h * grid_w * c->vis_in_ch * c->vis_temporal * c->vis_patch * c->vis_patch * sizeof(float), grid_h, grid_w);
     if (c->vis_lfm3) {   /* LFM3: the picture's rows over its tokens, the text's positions unchanged */
         m->vis_rows = calloc((size_t)tokens * c->hidden, sizeof(float));
         m->vis_map = malloc((size_t)n * sizeof(int));
         if (!m->vis_rows || !m->vis_map) { q36_vision_detach(m); return -1; }
         double t0 = now_s();
-        if (lfm3_vision_forward(&m->lvis, patches, grid_h, grid_w, m->vis_rows) != tokens) { q36_vision_detach(m); return -1; }
-        fprintf(stderr, "[qwen36] picture: %d x %d patches, %d rows, the tower %.2f s\n", grid_h, grid_w, tokens, now_s() - t0);
+        const int seen = q36_vc_get(pic, tokens, c->hidden, m->vis_rows);
+        if (!seen) {
+            if (lfm3_vision_forward(&m->lvis, patches, grid_h, grid_w, m->vis_rows) != tokens) { q36_vision_detach(m); return -1; }
+            q36_vc_put(pic, tokens, c->hidden, m->vis_rows);
+        }
+        m->vis_hash = pic;
+        fprintf(stderr, "[qwen36] picture: %d x %d patches, %d rows, %s %.2f s\n", grid_h, grid_w, tokens,
+                seen ? "read before, its rows kept:" : "the tower", now_s() - t0);
         const char *dump = getenv("Q36_VIS_DUMP");   /* the picture's rows, raw f32, for a check against a reference */
         if (dump && *dump) { FILE *f = fopen(dump, "wb"); if (f) { fwrite(m->vis_rows, sizeof(float), (size_t)tokens * c->hidden, f); fclose(f); } }
         for (int i = 0; i < n; i++) m->vis_map[i] = i >= first && i < first + tokens ? i - first : -1;
@@ -3836,9 +3863,16 @@ static int q36_vision_attach(Model *m, const float *patches, int grid_h, int gri
     }
 #endif
     double tv = now_s();
-    if (q38_vision_forward(&m->vis, patches, grid_h, grid_w, m->vis_rows) != tokens) { q36_vision_detach(m); return -1; }
-    fprintf(stderr, "[qwen36] picture: %d x %d patches, %d rows, the tower %.2f s (its matrices on %s)\n",
-            grid_h, grid_w, tokens, now_s() - tv, where);
+    const int seen = q36_vc_get(pic, tokens, c->hidden, m->vis_rows);   /* the same picture as an earlier turn's: no second tower */
+    if (!seen) {
+        if (q38_vision_forward(&m->vis, patches, grid_h, grid_w, m->vis_rows) != tokens) { q36_vision_detach(m); return -1; }
+        q36_vc_put(pic, tokens, c->hidden, m->vis_rows);
+    }
+    m->vis_hash = pic;
+    if (seen) fprintf(stderr, "[qwen36] picture: %d x %d patches, %d rows, read before, its rows kept: %.2f s\n",
+                      grid_h, grid_w, tokens, now_s() - tv);
+    else fprintf(stderr, "[qwen36] picture: %d x %d patches, %d rows, the tower %.2f s (its matrices on %s)\n",
+                 grid_h, grid_w, tokens, now_s() - tv, where);
     int cur = 0, maxpos = -1;
     for (int i = 0; i < n; i++) {
         int *pp = m->mpos + (size_t)i * 3;
@@ -8075,8 +8109,9 @@ static float *step_ex_control(Model *m, const int *ids, int S, int pos_base, int
      * derived from the caller's bookkeeping: the invariant that fed[0..len-1]
      * are the ids the state was built from is the whole safety argument. */
     kv_prefix_record(&m->kvp, ids, pos_base, S);
-    /* the placeholders' ids do not say which picture they held */
-    if (m->vis_map && m->vis_rows_n > 0) kv_prefix_taint(&m->kvp);
+    /* the placeholders' ids do not say which picture they held: the state is named by the picture's
+     * hash, and only a request that brings the same picture may reuse it (q36_serve_start_inner) */
+    if (m->vis_map && m->vis_rows_n > 0) { kv_prefix_taint(&m->kvp); m->kvp_vis_hash = m->vis_hash; }
     m->token_count += S; m->freq_token_count += S;
     if (!m->hot_pinned && m->hot_n > 0 && m->freq_token_count >= m->warmup_tokens) pin_hot_experts(m);
     m->kv_len = pos_base + S;
@@ -8921,7 +8956,13 @@ static void q36_ps_report(void) { coli_ps_report(&g_q36_ps); }
  * time (KV_SLOTS=1) and chat turns only: a scoring request (logprobs) and a pin=1 keep the
  * pins' pool, a parked conversation's short request takes nothing. COLI_PROMPT_SNAPSHOT=0
  * (or COLI_KV_PREFIX=0) turns it off. */
-static struct { int *ids; int len, cap; float *logit; Q36PinState *st; } g_q36_pes;
+static struct { int *ids; int len, cap; float *logit; Q36PinState *st; uint64_t pic; } g_q36_pes;   /* pic: the hash of the picture the prompt carried, 0 none */
+
+/* The held state is tainted by the picture this very request brought, and by nothing else: such a
+ * state is the prompt's end as much as a text one is, once the picture's hash is on the snapshot. */
+static int q36_tainted_beyond_picture(const Model *m) {
+    return m->kvp.tainted && !(m->vis_hash && m->vis_hash == m->kvp_vis_hash);
+}
 
 static int q36_pes_on(void) {
     static int on = -1;
@@ -8938,9 +8979,11 @@ static int g_q36_pes_due;   /* the prompt's length whose state is still to copy,
 static void q36_pes_take(Model *m, const int *ids, int np, const float *logit) {
     g_q36_pes_due = 0;
     if (QWEN_GRAPH(m)) return;   /* a copy of the CPU engine's state: the graph has its own snapshot */
-    if (!q36_pes_on() || !logit || np < 1 || m->kvp.tainted || g_q36_park.on || m->kv_len != np) return;
-    if (g_q36_pes.len == np && !memcmp(g_q36_pes.ids, ids, (size_t)np * sizeof(int))) return;   /* the snapshot that served it */
+    if (!q36_pes_on() || !logit || np < 1 || q36_tainted_beyond_picture(m) || g_q36_park.on || m->kv_len != np) return;
+    if (g_q36_pes.len == np && g_q36_pes.pic == m->vis_hash &&
+        !memcmp(g_q36_pes.ids, ids, (size_t)np * sizeof(int))) return;   /* the snapshot that served it */
     g_q36_pes.len = 0;
+    g_q36_pes.pic = m->vis_hash;
     if (g_q36_pes.cap < np) {
         int *grown = (int *)realloc(g_q36_pes.ids, (size_t)np * sizeof(int));
         if (!grown) return;
@@ -8987,7 +9030,7 @@ static int q36_pes_restore(Model *m, const int *ids, int np, const float **logit
     const int n = g_q36_pes.len;
     *logit = NULL;
     if (QWEN_GRAPH(m)) return 0;
-    if (!q36_pes_on() || n < 1 || n > np || !g_q36_pes.st ||
+    if (!q36_pes_on() || n < 1 || n > np || !g_q36_pes.st || g_q36_pes.pic != m->vis_hash ||
         memcmp(g_q36_pes.ids, ids, (size_t)n * sizeof(int)) != 0) return 0;
     if (!kv_prefix_holds(&m->kvp, g_q36_pes.ids, n) ||
         !q36_ring_holds(m->ring_pos, m->kv_ring, n - m->c.window + 1, n)) { g_q36_pes.len = 0; return 0; }
@@ -10229,6 +10272,15 @@ static int q36_serve_start_inner(Model *m, ServeReq *q, int **ids_out, int *np_o
     /* Grow the cache BEFORE deciding, so the decision sees the state that will
      * actually be there: ensure_kv preserves both the rows and the record. */
     ensure_kv(m);
+    /* The held state was built over a picture (it is marked tainted: the ids alone cannot tell two
+     * pictures apart). The same picture, by content, in the same place gives the same state: the
+     * placeholder ids are compared below as for any prompt, the hash says the pictures agree. This
+     * is what lets a chat that keeps a screenshot in its history read only the new turn. Q36_VIS_REUSE=0
+     * keeps the old rule: a picture's state is never reused. */
+    if (m->kvp.tainted && m->vis_hash && m->vis_hash == m->kvp_vis_hash && m->kvp.len > 0) {
+        const char *e = getenv("Q36_VIS_REUSE");
+        if (!(e && *e == '0')) m->kvp.tainted = 0;
+    }
     /* A chat client resends the whole transcript every turn. If this prompt
      * begins with the ids the current state was built from, that state already
      * IS the state at those positions: prefill only the tail. Either the reused
@@ -11140,7 +11192,7 @@ static void serve_mux(Model *m){
                     /* the image's rows are the prompt's: no decode row reads them; its rope
                      * positions stay with the conversation until the turn ends */
                     free(m->vis_rows); free(m->vis_map); m->vis_rows = NULL; m->vis_map = NULL;
-                    m->vis_rows_n = m->vis_map_len = 0;
+                    m->vis_rows_n = m->vis_map_len = 0; m->vis_hash = 0;
                     if (ok) { t->active = 1; t->limited = 1; t->forwards = 1; }
                     else { free(m->mpos); m->mpos = NULL; m->mpos_len = m->rope_delta = 0; }
 #ifdef COLI_CUDA

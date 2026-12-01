@@ -332,6 +332,20 @@ on `/v1/chat/completions`. One image per request. `Q36_MAX_IMAGE_TOKENS`
 caps the tokens an image costs (the preprocessor's own ceiling is far above
 what a CPU prefill wants); the image is shrunk, not cropped.
 
+A chat client resends the whole conversation every turn, and a pasted
+screenshot is in it every time. The engine names a picture by a hash of its
+patches and grid (`kv_image_key.h`) and keeps two things by that name: the
+tower's rows (`Q36_VIS_CACHE`, 4 pictures by default), so the tower runs once
+per picture and not once per turn, and the held state, so a prompt that brings
+the same picture reads only what follows it, through the prefix and through the
+prompt-end snapshot (`Q36_VIS_REUSE=0` restores the old rule, a state that holds
+a picture is never reused). Before this a 72 x 120-patch screenshot cost 611-689 s
+of tower on the CPU and a full read of the conversation on every turn: a chat with
+one screenshot in it took 6 to 16 minutes a turn. Another picture, or the same bytes
+at another grid, is another name: it runs the tower and gets no state of the first.
+The first reading of a picture still costs the tower (the CPU runs it; the tower is
+not on the Vulkan card yet).
+
 `tools/make_qwen36_vl_tiny.py` builds a toy `Qwen3_5ForConditionalGeneration`
 and a reference from transformers with one 4 x 8-patch image; the engine
 matches it token for token, and `tests/test_qwen36_vision_serve.py` holds the
