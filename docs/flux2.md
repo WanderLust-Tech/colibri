@@ -1,6 +1,8 @@
 # FLUX.2 klein (working notes, in progress)
 
-Status: **planning, 2026-12-03.** Nothing runs yet. This file is the spec the port is built and tested against; it is
+Status: **2026-12-03: text to picture works on the CPU** (`c/flux2.c`, F0 to F4a below), 4B and 9B, held to diffusers
+stage by stage. Not built yet: the card, `--serve` and the gateway, the router and installer, editing with reference
+pictures. This file is the spec the port is built and tested against; it is
 read from the diffusers 0.43 source (`pipeline_flux2_klein.py`, `transformer_flux2.py`) and the model folders'
 `config.json` files, not from memory. Target: `black-forest-labs/FLUX.2-klein-9B` (FLUX Non-Commercial licence,
 gated: a Hugging Face token that has accepted the licence). The same code must also run `FLUX.2-klein-4B`
@@ -84,3 +86,19 @@ the engine caught by the tests, and the real checkpoints held to the pipeline th
 
 `FLUX.2-klein-9B` is in `~/colibri-models/flux2-klein-9b` (the folder layout of the repo: `transformer/`, `text_encoder/`,
 `tokenizer/`, `vae/`, `scheduler/`; the repo's single-file copy of the transformer at the root is not needed). About 32 GB.
+
+## Measured so far (2026-12-03, CPU only, int8 weights, 24-core i9, 512x512, 4 steps)
+
+| | klein 4B | klein 9B |
+|---|---|---|
+| text encoder (27 layers, 512 tokens) | 6.9 s | 12.4 s |
+| 4 denoising steps | 38.6 s | 83.3 s |
+| VAE decode | 2.9 s | 2.9 s |
+| resident (encoder / transformer) | 2.7 / 3.7 GB | 5.2 / 8.8 GB |
+
+On the real 4B against a float32 diffusers reference (bf16 weights as stored, f32 activations): text encoder 9e-7,
+every transformer tap 2e-7 to 2e-6, the four loop steps 1e-7 to 4e-6, the VAE decode 6e-7. On the tiny fixture the same
+checks run in CI-sized time with 40 mutations of the engine all caught except the layer-norm eps (below what the toy
+activations can show). The 9B text encoder was compared with a bfloat16 torch run only (a float32 copy needs 32 GB of
+RAM): 4e-3 on the real rows, 4e-2 on the padding rows, which is the bf16 reference's own noise (the 4B shows 9e-7 on
+both against float32).
