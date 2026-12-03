@@ -1057,6 +1057,7 @@ class FamilyRegistryTest(unittest.TestCase):
             # template is the identity and `coli tune` refuses the modality.
             "qwen_image": "hello {world}",
             "zimage": "hello {world}",
+            "flux2": "hello {world}",
             # The same for a music model: the caption is the prompt, nothing to replay.
             "ace_step": "hello {world}",
             "qwen3_embedding": "hello {world}",

@@ -1,0 +1,11 @@
+# Pinned dependencies for the FLUX.2 klein tiny oracle (tools/make_flux2_tiny.py, tools/flux2_ref.py): the versions the
+# reference was generated with. Flux2KleinPipeline is in diffusers' releases (0.37 and later); the tiny model needs 0.43 for AutoencoderKLFlux2's signature.
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.15.0+cpu; sys_platform != "darwin"
+torch==2.15.0; sys_platform == "darwin"
+safetensors==0.8.0
+transformers==5.23.0
+tokenizers==0.23.3
+numpy
+pillow
+diffusers==0.43.0

@@ -23,7 +23,7 @@ Eighteen engines run today. Eleven are for language models: **GLM-5.2/5.3**,
 **GLM-5.3-Flash**, **Inkling**, **Kimi K3**, **DeepSeek V4 Flash**,
 **DeepSeek V4.1 Flash**, **MiMo-V2.6 Flash** (and Pro), **Qwen3.8-Flash-Next**,
 **Qwen3.6** (which also runs Qwen3-Coder and the dense Qwen3.8-27B),
-**Gemma-4** (the 26B-A4B mixture of experts) and **OLMoE**. Two draw pictures: **Qwen-Image-2.1** and **Z-Image**. One makes music: **ACE-Step 1.5**. One makes embeddings and ranks documents: **Qwen3-Embedding** and **Qwen3-Reranker**. One transcribes speech: **Qwen3-ASR**. One speaks text: **Qwen3-TTS**. Two answer decisions:
+**Gemma-4** (the 26B-A4B mixture of experts) and **OLMoE**. Three draw pictures: **Qwen-Image-2.1**, **Z-Image** and **FLUX.2 klein**. One makes music: **ACE-Step 1.5**. One makes embeddings and ranks documents: **Qwen3-Embedding** and **Qwen3-Reranker**. One transcribes speech: **Qwen3-ASR**. One speaks text: **Qwen3-TTS**. Two answer decisions:
 **Laya** and **GLiNER2.5-Decide**, with a third decision model, **Clef**, on the
 Qwen3.6 engine. [Which one for my machine](#which-model-for-my-machine)
 
@@ -209,6 +209,7 @@ and what is installed on the fork owner's machine.
 | Qwen3-Coder-30B-A3B: code and tool calls, no thinking | `qwen3-coder-30b` | 19 GB | 8 / 18 GB | CUDA, Vulkan (integrated too) | 8.5-9.6 tok/s with every expert in RAM, 5.1 with 32 per layer (A, CPU) |
 | **Qwen-Image-2.1**: text to picture, non-commercial licence | `qwen-image-2.1` | 33 GB | 12 / 18 GB | Vulkan | one 768x512 picture in 2 min 40 s (8 Zen 4 cores, CPU) |
 | **Z-Image-Turbo**: text to picture, Apache-2.0 licence, the lighter picture model | `z-image-turbo` | 33 GB | 10 / 14 GB | Vulkan | one 768x768 picture in 13 s of denoising on an RTX 5090 (1.4 s a step), 171 s on the CPU (24-core i9) |
+| **FLUX.2 klein 9B**: text to picture and editing with reference pictures (editing is being built), non-commercial licence (4B is Apache-2.0 too) | `flux2-klein-9b` | 32 GB | 16 / 24 GB | Vulkan | one 1024x1024 picture in 28 s on an RTX 5090 (4 steps), 99 s on the CPU at 512x512 (24-core i9) |
 | **ACE-Step 1.5**: text to music, MIT licence | `ace-step-1.5` | 6.4 GB | 9 / 12 GB | CPU | 10 s of music in 16 s (24-core i9, CPU) |
 | **Qwen3-Embedding-0.6B**: text to vectors for search, Apache-2.0 licence (4B and 8B too) | `qwen3-embedding-0.6b` | 1.2 GB | 2 / 4 GB | CPU | 64 texts of 24 tokens in 2.6 s (24-core i9, CPU) |
 | **Qwen3-Reranker-0.6B**: sorts documents by how well they answer a query, Apache-2.0 licence (4B and 8B too) | `qwen3-reranker-0.6b` | 1.2 GB | 2 / 4 GB | CPU | 64 documents of about 25 tokens in 10.6 s (24-core i9, CPU) |
@@ -263,7 +264,7 @@ Each family has its page: [qwen36.md](docs/qwen36.md) (Qwen3.6, Qwen3-Coder,
 Qwen3.8-27B), [qwen38.md](docs/qwen38.md), [deepseek-v4.md](docs/deepseek-v4.md),
 [deepseek-v41.md](docs/deepseek-v41.md), [mimo.md](docs/mimo.md),
 [gemma4.md](docs/gemma4.md), [glm53-flash.md](docs/glm53-flash.md), [inkling.md](docs/inkling.md),
-[kimi_k3.md](docs/kimi_k3.md), [qwen-image.md](docs/qwen-image.md), [zimage.md](docs/zimage.md),
+[kimi_k3.md](docs/kimi_k3.md), [qwen-image.md](docs/qwen-image.md), [zimage.md](docs/zimage.md), [flux2.md](docs/flux2.md),
 [laya.md](docs/laya.md), [gliner_decide.md](docs/gliner_decide.md),
 [clef.md](docs/clef.md), and GLM-5.2 in the [Quick Start](docs/quickstart.md#3-get-the-model).
 Checkpoints with the same architecture as a supported one, such as
@@ -683,6 +684,7 @@ c/
 ├── olmoe.c               OLMoE  (make olmoe)
 ├── qwenimage.c           Qwen-Image-2.1  (make qwenimage)
 ├── zimage.c              Z-Image  (make zimage)
+├── flux2.c               FLUX.2 klein  (make flux2)
 ├── acestep.c             ACE-Step 1.5  (make acestep)
 ├── qwen3embed.c          Qwen3-Embedding and Qwen3-Reranker  (make qwen3embed)
 ├── qwen3asr.c            Qwen3-ASR  (make qwen3asr)

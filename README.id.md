@@ -24,8 +24,8 @@ Saat ini ada lima belas engine yang dapat dijalankan. Sebelas di antaranya untuk
 model bahasa: **GLM-5.2/5.3**, **GLM-5.3-Flash**, **Inkling**, **Kimi K3**,
 **DeepSeek V4 Flash**, **DeepSeek V4.1 Flash**, **MiMo-V2.6 Flash** (dan Pro),
 **Qwen3.8-Flash-Next**, **Qwen3.6** (yang juga menjalankan Qwen3-Coder dan model
-dense Qwen3.8-27B), **Gemma-4** (26B-A4B, campuran pakar), serta **OLMoE**. Dua menghasilkan gambar:
-**Qwen-Image-2.1** dan **Z-Image**. Dua digunakan untuk menjawab pertanyaan pengambilan keputusan:
+dense Qwen3.8-27B), **Gemma-4** (26B-A4B, campuran pakar), serta **OLMoE**. Tiga menghasilkan gambar:
+**Qwen-Image-2.1**, **Z-Image** dan **FLUX.2 klein**. Dua digunakan untuk menjawab pertanyaan pengambilan keputusan:
 **Laya** dan **GLiNER2.5-Decide**, dengan model keputusan ketiga, **Clef**, pada
 engine Qwen3.6. [Mana yang cocok untuk mesin saya](#which-model-for-my-machine)
 
@@ -225,6 +225,7 @@ ukuran yang dicantumkan Hugging Face untuk setiap repository.
 | Qwen3-Coder-30B-A3B: kode dan tool calls, tanpa thinking | `qwen3-coder-30b` | 19 GB | 8 / 18 GB | CUDA, Vulkan (termasuk terintegrasi) | 8.5-9.6 tok/s dengan semua pakar di RAM, 5.1 dengan 32 per layer (A, CPU) |
 | **Qwen-Image-2.1**: teks ke gambar, lisensi nonkomersial | `qwen-image-2.1` | 33 GB | 12 / 18 GB | Vulkan | satu gambar 768x512 dalam 2 min 40 s (8 core Zen 4, CPU) |
 | **Z-Image-Turbo**: teks ke gambar, lisensi Apache-2.0, model gambar yang lebih ringan | `z-image-turbo` | 33 GB | 10 / 14 GB | Vulkan | satu gambar 768x768, denoising 13 s di RTX 5090 (1,4 s per langkah), 171 s di CPU (i9 24 core) |
+| **FLUX.2 klein 9B**: teks ke gambar, lisensi non-komersial (4B Apache-2.0 juga) | `flux2-klein-9b` | 32 GB | 16 / 24 GB | Vulkan | satu gambar 1024x1024 dalam 28 s di RTX 5090 (4 langkah), 99 s di CPU pada 512x512 (i9 24 inti) |
 | **ACE-Step 1.5**: teks ke musik, lisensi MIT | `ace-step-1.5` | 6.4 GB | 9 / 12 GB | CPU | 10 detik musik dalam 16 detik (i9 24 core, CPU) |
 | **Qwen3-Embedding-0.6B**: teks ke vektor untuk pencarian, lisensi Apache-2.0 (juga 4B dan 8B) | `qwen3-embedding-0.6b` | 1.2 GB | 2 / 4 GB | CPU | 64 teks masing-masing 24 token dalam 2,6 detik (i9 24 core, CPU) |
 | **Qwen3-Reranker-0.6B**: mengurutkan dokumen menurut seberapa baik ia menjawab sebuah kueri, lisensi Apache-2.0 (juga 4B dan 8B) | `qwen3-reranker-0.6b` | 1.2 GB | 2 / 4 GB | CPU | 64 dokumen masing-masing sekitar 25 token dalam 10,6 detik (i9 24 core, CPU) |
@@ -731,6 +732,7 @@ c/
 ├── olmoe.c               OLMoE  (make olmoe)
 ├── qwenimage.c           Qwen-Image-2.1  (make qwenimage)
 ├── zimage.c              Z-Image  (make zimage)
+├── flux2.c               FLUX.2 klein  (make flux2)
 ├── acestep.c             ACE-Step 1.5  (make acestep)
 ├── qwen3embed.c          Qwen3-Embedding and Qwen3-Reranker  (make qwen3embed)
 ├── qwen3asr.c            Qwen3-ASR  (make qwen3asr)

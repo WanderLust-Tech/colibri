@@ -148,6 +148,7 @@ Starting colibri
 | Qwen3-Coder-30B-A3B：写代码和工具调用，不带思考 | `qwen3-coder-30b` | 19 GB | 8 / 18 GB | CUDA、Vulkan（含集成显卡） | 全部专家都在内存中时 8.5-9.6 tok/s，每层 32 个时 5.1（A，CPU） |
 | **Qwen-Image-2.1**：文生图，非商业许可 | `qwen-image-2.1` | 33 GB | 12 / 18 GB | Vulkan | 一张 768x512 的图片用时 2 分 40 秒（8 个 Zen 4 核心，CPU） |
 | **Z-Image-Turbo**：文生图，Apache-2.0 许可，更轻量的图像模型 | `z-image-turbo` | 33 GB | 10 / 14 GB | Vulkan | 一张 768x768 的图片，在 RTX 5090 上去噪 13 秒（每步 1.4 秒），在 CPU（24 核 i9）上 171 秒 |
+| **FLUX.2 klein 9B**：文生图，非商业许可（4B 为 Apache-2.0） | `flux2-klein-9b` | 32 GB | 16 / 24 GB | Vulkan | 在 RTX 5090 上一张 1024x1024 的图片 28 秒（4 步），CPU 上 512x512 需 99 秒（24 核 i9） |
 | **ACE-Step 1.5**：文生音乐，MIT 许可 | `ace-step-1.5` | 6.4 GB | 9 / 12 GB | CPU | 10 秒音乐用时 16 秒（24 核 i9，CPU） |
 | **Qwen3-Embedding-0.6B**：文本转检索用向量，Apache-2.0 许可（另有 4B 和 8B） | `qwen3-embedding-0.6b` | 1.2 GB | 2 / 4 GB | CPU | 64 段各 24 个 token 的文本用时 2.6 秒（24 核 i9，CPU） |
 | **Qwen3-Reranker-0.6B**：按文档回答查询的程度排序，Apache-2.0 许可（另有 4B 和 8B） | `qwen3-reranker-0.6b` | 1.2 GB | 2 / 4 GB | CPU | 64 篇约 25 个 token 的文档用时 10.6 秒（24 核 i9，CPU） |
@@ -428,6 +429,7 @@ c/
 ├── olmoe.c               OLMoE  (make olmoe)
 ├── qwenimage.c           Qwen-Image-2.1  (make qwenimage)
 ├── zimage.c              Z-Image  (make zimage)
+├── flux2.c               FLUX.2 klein  (make flux2)
 ├── acestep.c             ACE-Step 1.5  (make acestep)
 ├── qwen3embed.c          Qwen3-Embedding and Qwen3-Reranker  (make qwen3embed)
 ├── qwen3asr.c            Qwen3-ASR  (make qwen3asr)

@@ -1722,8 +1722,7 @@ endif
 zimage$(EXE): zimage.c $(VK_OBJ) $(VK_SPV) .build-config
 	$(CC) $(CFLAGS) zimage.c $(VK_OBJ) -o zimage$(EXE) $(LDFLAGS)
 
-# FLUX.2 [klein] (docs/flux2.md): the same kernels as zimage, built stage by stage (flux2.c says where it is). Not in
-# `install` until the engine makes pictures.
+# FLUX.2 [klein] (docs/flux2.md): the same kernels and the same line protocol as zimage, a different network.
 ifneq ($(EXE),)
 .PHONY: flux2
 flux2: flux2$(EXE)
@@ -3971,7 +3970,7 @@ check:
 	$(MAKE) portable
 	$(MAKE) test
 
-install: colibri$(EXE) glm53$(EXE) inkling$(EXE) kimi_k3$(EXE) olmoe$(EXE) qwen36$(EXE) qwen38$(EXE) deepseek_v41$(EXE) mimo$(EXE) gemma4$(EXE) acestep_audio_tool$(EXE) qwenimage$(EXE) zimage$(EXE) acestep$(EXE) qwen3embed$(EXE) qwen3asr$(EXE) qwen3tts$(EXE) laya$(EXE) gliner_decide$(EXE) \
+install: colibri$(EXE) glm53$(EXE) inkling$(EXE) kimi_k3$(EXE) olmoe$(EXE) qwen36$(EXE) qwen38$(EXE) deepseek_v41$(EXE) mimo$(EXE) gemma4$(EXE) acestep_audio_tool$(EXE) qwenimage$(EXE) zimage$(EXE) flux2$(EXE) acestep$(EXE) qwen3embed$(EXE) qwen3asr$(EXE) qwen3tts$(EXE) laya$(EXE) gliner_decide$(EXE) \
 	$(if $(filter 1,$(COLI_V4_SUPPORTED)),deepseek-v4,)
 	$(INSTALL) -d $(DESTDIR)$(BINDIR)
 	$(INSTALL) -d $(DESTDIR)$(LIBEXECDIR)
@@ -3986,6 +3985,7 @@ install: colibri$(EXE) glm53$(EXE) inkling$(EXE) kimi_k3$(EXE) olmoe$(EXE) qwen3
 	$(INSTALL) -m 755 qwen38$(EXE) $(DESTDIR)$(LIBEXECDIR)/qwen38$(EXE)
 	$(INSTALL) -m 755 qwenimage$(EXE) $(DESTDIR)$(LIBEXECDIR)/qwenimage$(EXE)
 	$(INSTALL) -m 755 zimage$(EXE) $(DESTDIR)$(LIBEXECDIR)/zimage$(EXE)
+	$(INSTALL) -m 755 flux2$(EXE) $(DESTDIR)$(LIBEXECDIR)/flux2$(EXE)
 	$(INSTALL) -m 755 acestep$(EXE) $(DESTDIR)$(LIBEXECDIR)/acestep$(EXE)
 	$(INSTALL) -m 755 qwen3embed$(EXE) $(DESTDIR)$(LIBEXECDIR)/qwen3embed$(EXE)
 	$(INSTALL) -m 755 qwen3asr$(EXE) $(DESTDIR)$(LIBEXECDIR)/qwen3asr$(EXE)

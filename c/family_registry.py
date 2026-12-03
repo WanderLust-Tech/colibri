@@ -1829,6 +1829,36 @@ FAMILIES = (
         tokenizer_file="tokenizer/tokenizer.json",
     ),
     FamilyDescriptor(
+        id="flux2",
+        # A diffusers pipeline: read from model_index.json's _class_name (see resolve_model).
+        model_types=("flux2kleinpipeline",),
+        display_name="FLUX.2 klein",
+        display_scale="",
+        engine_artifact="flux2",
+        engine_aliases=(),
+        engine_group="flux2",
+        internal_arch="flux2",
+        build_target="flux2",
+        process_names=("flux2",),
+        default_model_id="flux2-klein-9b-colibri",
+        cli_adapter="qwen_image",
+        gateway_adapter="qwen_image",
+        planner_id="qwen_image",
+        planner_geometry=None,
+        planner_unsupported_reason=(
+            "an image model has no KV cache and no experts; coli plan sizes its "
+            "text encoder, DiT and VAE instead (image_engine.plan_image_model)"),
+        expert_inventory=lambda _name, _size, _config, _dtype=None: (),
+        config_section="root",
+        limits=FamilyLimits(1, 1, 1, 1, 1, 0, ""),
+        capabilities=FamilyCapabilities(False, False, False, False),
+        has_gateway_adapter=True,
+        has_cli_adapter=True,
+        supports_accelerator=False,
+        modality="image",
+        tokenizer_file="tokenizer/tokenizer.json",
+    ),
+    FamilyDescriptor(
         id="ace_step",
         # ACE-Step 1.5 text-to-music. The checkpoint root carries the DiT's config.json, whose
         # model_type is "acestep"; the text encoder (Qwen3-Embedding-0.6B/), the turbo DiT

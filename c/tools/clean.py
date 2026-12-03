@@ -45,6 +45,7 @@ FILES = [
     "gemma4", "gemma4.exe",
     "qwenimage", "qwenimage.exe",
     "zimage", "zimage.exe",
+    "flux2", "flux2.exe",
     "acestep", "acestep.exe",
     "qwen3embed", "qwen3embed.exe",
     "qwen3asr", "qwen3asr.exe",
