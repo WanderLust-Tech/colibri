@@ -40,6 +40,9 @@ TOKENIZER_FILE = "processor/tokenizer.json"   # forward slash: fine on Windows t
 # Where a pipeline keeps its tokenizer: Qwen-Image's `processor/` (a Qwen3-VL processor), Z-Image's `tokenizer/`.
 TOKENIZER_FILES = (TOKENIZER_FILE, "tokenizer/tokenizer.json")
 COMPONENTS = ("text_encoder", "transformer", "vae", "processor", "scheduler")
+# Pipelines that read only the first layers of their text encoder (FLUX.2 klein takes the hidden states after layers 9, 18 and
+# 27): the layers after those are on disk and never in RAM.
+TEXT_ENCODER_LAYERS_USED = {"Flux2KleinPipeline": 27}
 
 # What an engine that says less than the contract is assumed to mean. The
 # engine's READY line wins field by field; these only fill gaps.
@@ -1013,6 +1016,7 @@ def inspect_image_model(model_dir):
         resident = 0
         skipped = 0
         lm_prefixed = False
+        used_layers = TEXT_ENCODER_LAYERS_USED.get(index.get("_class_name")) if name == "text_encoder" else None
         if name == "text_encoder":
             lm_prefixed = any(tensor.startswith("model.language_model.") for shard in weights for tensor, *_ in _tensors(shard))
         for shard in weights:
@@ -1027,6 +1031,10 @@ def inspect_image_model(model_dir):
                     prefix = "model.language_model." if lm_prefixed else "model."
                     if not tensor.startswith(prefix):
                         skipped += elements
+                        continue
+                    layer = re.match(r"model\.layers\.(\d+)\.", tensor)
+                    if layer and used_layers is not None and int(layer.group(1)) >= used_layers:
+                        skipped += elements          # a layer past the last one the pipeline reads
                         continue
                     resident += _quantized_bytes(shape, nbytes, dtype)
                 elif name == "transformer":
@@ -1134,7 +1142,7 @@ def format_image_plan(plan):
     text = next(c for c in plan["components"] if c["name"] == "text_encoder")
     if text.get("unloaded_params"):
         lines.append(f"{'':15}text encoder: {text['unloaded_params'] / 1e9:.1f}B parameters "
-                     "(vision tower, lm_head) stay on disk")
+                     "(vision tower, lm_head, layers it never reads) stay on disk")
     lines.append("")
     available = plan["memory"]["available_bytes"]
     labels = {"resident": "all resident", "text_encoder_on_demand": "text encoder on demand"}
