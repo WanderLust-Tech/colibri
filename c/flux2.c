@@ -817,6 +817,352 @@ static void dit_forward(Dit *d, const float *txt, int Nt, const float *img, int 
     free(v); free(at); free(pr); free(ff); free(sw); free(cat); free(emb);
 }
 
+/* ---- VAE decoder (AutoencoderKLFlux2: 32 latent channels, a 1x1 post-quant convolution, batch-norm latents) -------- */
+
+/* Everything is NHWC f32: a pixel's channels are contiguous, so a 3x3 convolution is one matrix product over
+ * im2col rows (taps in (ky, kx, channel) order) and its output rows are already NHWC. Convolutions run in bands of
+ * rows so that the im2col matrix stays a few hundred MB at any size. */
+typedef struct { int cin, cout, k; float *w, *b; } Conv;
+typedef struct { float *g, *b; } GNorm;
+typedef struct { GNorm n1, n2; Conv c1, c2, sc; int has_sc, cin, cout; } VRes;
+typedef struct { GNorm gn; Lin q, k, v, o; } VAttn;
+typedef struct {
+    Conv pq, in, out; GNorm nout; int has_pq;
+    float *bn_mean, *bn_std;      /* [4 x latent_ch]: the running statistics of the 2x2-patched latents */
+    float bn_eps;
+    VRes mid[2]; VAttn att;
+    VRes up[4][3]; Conv upc[4];
+    int ch[4];                   /* channels of the up blocks, in decoding order */
+    int groups, latent_ch; float eps, scaling, shift;
+    int loaded;
+} Vae;
+
+static void conv_load(shards *S, const char *name, int cin, int cout, int k, Conv *c){
+    char wn[256], bn[256];
+    snprintf(wn, sizeof wn, "%s.weight", name); snprintf(bn, sizeof bn, "%s.bias", name);
+    int64_t n = (int64_t)cout * cin * k * k;
+    need_tensor(S, wn, cout, (int64_t)cin * k * k);
+    float *raw = fmalloc((size_t)n);
+    st_read_f32_cap(S, wn, raw, n, 1);
+    c->cin = cin; c->cout = cout; c->k = k;
+    c->w = fmalloc((size_t)n);
+    for (int co = 0; co < cout; co++)
+        for (int ci = 0; ci < cin; ci++)
+            for (int ky = 0; ky < k; ky++)
+                for (int kx = 0; kx < k; kx++)
+                    c->w[(int64_t)co * k * k * cin + (ky * k + kx) * cin + ci] = raw[(((int64_t)co * cin + ci) * k + ky) * k + kx];
+    free(raw);
+    c->b = vec_load(S, bn, cout);
+}
+static void conv_free(Conv *c){ free(c->w); free(c->b); memset(c, 0, sizeof *c); }
+static void gnorm_load(shards *S, const char *name, int C, GNorm *g){
+    char n[256];
+    snprintf(n, sizeof n, "%s.weight", name); g->g = vec_load(S, n, C);
+    snprintf(n, sizeof n, "%s.bias", name); g->b = vec_load(S, n, C);
+}
+static void gnorm_free(GNorm *g){ free(g->g); free(g->b); memset(g, 0, sizeof *g); }
+
+static void vres_load(shards *S, const char *pre, int cin, int cout, VRes *r){
+    char n[256];
+    r->cin = cin; r->cout = cout;
+    snprintf(n, sizeof n, "%s.norm1", pre); gnorm_load(S, n, cin, &r->n1);
+    snprintf(n, sizeof n, "%s.conv1", pre); conv_load(S, n, cin, cout, 3, &r->c1);
+    snprintf(n, sizeof n, "%s.norm2", pre); gnorm_load(S, n, cout, &r->n2);
+    snprintf(n, sizeof n, "%s.conv2", pre); conv_load(S, n, cout, cout, 3, &r->c2);
+    r->has_sc = cin != cout;
+    if (r->has_sc) { snprintf(n, sizeof n, "%s.conv_shortcut", pre); conv_load(S, n, cin, cout, 1, &r->sc); }
+}
+static void vres_free(VRes *r){
+    gnorm_free(&r->n1); gnorm_free(&r->n2); conv_free(&r->c1); conv_free(&r->c2);
+    if (r->has_sc) conv_free(&r->sc);
+    memset(r, 0, sizeof *r);
+}
+
+static void vae_config(Vae *v, const char *model){
+    char dir[2048]; snprintf(dir, sizeof dir, "%s/vae", model);
+    char *arena = NULL;
+    jval *c = read_json(dir, "config.json", &arena);
+    v->latent_ch = (int)jnum(c, "latent_channels", 32);
+    v->groups = (int)jnum(c, "norm_num_groups", 32);
+    v->scaling = (float)jnum(c, "scaling_factor", 1.0);   /* the Flux2 VAE has none: z is used as it comes */
+    v->shift = (float)jnum(c, "shift_factor", 0.0);
+    int lpb = (int)jnum(c, "layers_per_block", 2);
+    int mid_attn = jbool(c, "mid_block_add_attention", 1);
+    v->bn_eps = (float)jnum(c, "batch_norm_eps", 1e-4);
+    jval *ps = json_get(c, "patch_size");
+    int patch_ok = !ps || (ps->t == J_ARR && ps->len == 2 && ps->kids[0]->t == J_NUM && ps->kids[1]->t == J_NUM && (int)ps->kids[0]->num == 2 && (int)ps->kids[1]->num == 2);
+    int pq = jbool(c, "use_post_quant_conv", 1);
+    jval *bo = json_get(c, "block_out_channels");
+    int ok = bo && bo->t == J_ARR && bo->len == 4;
+    for (int i = 0; ok && i < 4; i++) {
+        double x = bo->kids[i]->t == J_NUM ? bo->kids[i]->num : -1;
+        ok = x > 0 && x <= 4096;
+        if (ok) v->ch[3 - i] = (int)x;               /* the decoder walks the list backwards */
+    }
+    json_free(c); free(arena);
+    v->eps = 1e-6f; v->has_pq = pq;
+    if (!ok || lpb != 2 || !mid_attn || !patch_ok || v->latent_ch <= 0 || v->latent_ch > 64 || v->groups <= 0 || v->groups > 256) {
+        fprintf(stderr, "[flux2] vae/config.json: unsupported shape (needs four blocks, layers_per_block 2, a mid attention, 2x2 latent patches)\n");
+        exit(1);
+    }
+    for (int i = 0; i < 4; i++) if (v->ch[i] % v->groups) { fprintf(stderr, "[flux2] vae/config.json: channels not divisible by the groups\n"); exit(1); }
+}
+
+static void vae_load(Vae *v, const char *model){
+    if (v->loaded) return;
+    char dir[2048]; snprintf(dir, sizeof dir, "%s/vae", model);
+    shards S; memset(&S, 0, sizeof S);
+    st_init(&S, dir);
+    double t0 = now_s();
+    char n[256];
+    if (v->has_pq) conv_load(&S, "post_quant_conv", v->latent_ch, v->latent_ch, 1, &v->pq);
+    { int nb = 4 * v->latent_ch;
+      float *var = vec_load(&S, "bn.running_var", nb);
+      v->bn_mean = vec_load(&S, "bn.running_mean", nb); v->bn_std = fmalloc(nb);
+      for (int i = 0; i < nb; i++) v->bn_std[i] = sqrtf(var[i] + v->bn_eps);
+      free(var); }
+    conv_load(&S, "decoder.conv_in", v->latent_ch, v->ch[0], 3, &v->in);
+    for (int i = 0; i < 2; i++) { snprintf(n, sizeof n, "decoder.mid_block.resnets.%d", i); vres_load(&S, n, v->ch[0], v->ch[0], &v->mid[i]); }
+    int C = v->ch[0];
+    gnorm_load(&S, "decoder.mid_block.attentions.0.group_norm", C, &v->att.gn);
+#define AT(s) (snprintf(n, sizeof n, "decoder.mid_block.attentions.0.%s", s), n)
+    lin_load(&S, AT("to_q.weight"), C, C, 32, &v->att.q); v->att.q.bias = vec_load(&S, AT("to_q.bias"), C);
+    lin_load(&S, AT("to_k.weight"), C, C, 32, &v->att.k); v->att.k.bias = vec_load(&S, AT("to_k.bias"), C);
+    lin_load(&S, AT("to_v.weight"), C, C, 32, &v->att.v); v->att.v.bias = vec_load(&S, AT("to_v.bias"), C);
+    lin_load(&S, AT("to_out.0.weight"), C, C, 32, &v->att.o); v->att.o.bias = vec_load(&S, AT("to_out.0.bias"), C);
+#undef AT
+    int prev = v->ch[0];
+    for (int b = 0; b < 4; b++)
+        for (int r = 0; r < 3; r++) {
+            snprintf(n, sizeof n, "decoder.up_blocks.%d.resnets.%d", b, r);
+            vres_load(&S, n, r == 0 ? prev : v->ch[b], v->ch[b], &v->up[b][r]);
+            if (r == 2) prev = v->ch[b];
+        }
+    for (int b = 0; b < 3; b++) { snprintf(n, sizeof n, "decoder.up_blocks.%d.upsamplers.0.conv", b); conv_load(&S, n, v->ch[b], v->ch[b], 3, &v->upc[b]); }
+    gnorm_load(&S, "decoder.conv_norm_out", v->ch[3], &v->nout);
+    conv_load(&S, "decoder.conv_out", v->ch[3], 3, 3, &v->out);
+    st_destroy(&S);
+    v->loaded = 1;
+    fprintf(stderr, "[flux2] vae decoder loaded, %.1f s\n", now_s() - t0);
+}
+
+static void vae_free(Vae *v){
+    if (!v->loaded) return;
+    if (v->has_pq) conv_free(&v->pq);
+    free(v->bn_mean); free(v->bn_std);
+    conv_free(&v->in); conv_free(&v->out); gnorm_free(&v->nout);
+    for (int i = 0; i < 2; i++) vres_free(&v->mid[i]);
+    gnorm_free(&v->att.gn); lin_free(&v->att.q); lin_free(&v->att.k); lin_free(&v->att.v); lin_free(&v->att.o);
+    for (int b = 0; b < 4; b++) for (int r = 0; r < 3; r++) vres_free(&v->up[b][r]);
+    for (int b = 0; b < 3; b++) conv_free(&v->upc[b]);
+    memset(v, 0, sizeof *v);
+}
+
+/* y[H][W][cout] = conv(x[H][W][cin]), zero padding, k = 3 or 1 */
+static void conv_fwd(const Conv *c, const float *x, int H, int W, float *y){
+    int K = c->k * c->k * c->cin;
+    QiMat m = { QI_F32, c->cout, K, c->w, NULL, 0 };
+    if (c->k == 1) { qi_gemm(y, x, H * W, &m, c->b); return; }
+    int R = (int)((48u << 20) / ((size_t)W * K));
+    if (R < 1) R = 1;
+    if (R > H) R = H;
+    float *col = fmalloc((size_t)R * W * K);
+    for (int y0 = 0; y0 < H; y0 += R) {
+        int rows = R < H - y0 ? R : H - y0;
+        #pragma omp parallel for schedule(static)
+        for (int p = 0; p < rows * W; p++) {
+            int yy = y0 + p / W, xx = p % W;
+            float *o = col + (size_t)p * K;
+            for (int ky = 0; ky < 3; ky++)
+                for (int kx = 0; kx < 3; kx++) {
+                    int sy = yy + ky - 1, sx = xx + kx - 1;
+                    if (sy < 0 || sy >= H || sx < 0 || sx >= W) memset(o, 0, (size_t)c->cin * 4);
+                    else memcpy(o, x + ((size_t)sy * W + sx) * c->cin, (size_t)c->cin * 4);
+                    o += c->cin;
+                }
+        }
+        qi_gemm(y + (size_t)y0 * W * c->cout, col, rows * W, &m, c->b);
+    }
+    free(col);
+}
+
+/* GroupNorm over [HW][C] (the groups are runs of C / groups channels), optionally followed by SiLU. */
+static void gnorm_fwd(float *y, const float *x, const GNorm *gn, int HW, int C, int groups, float eps, int act){
+    int cg = C / groups;
+    #pragma omp parallel for schedule(static)
+    for (int g = 0; g < groups; g++) {
+        double s = 0, s2 = 0;
+        for (int p = 0; p < HW; p++) {
+            const float *r = x + (size_t)p * C + (size_t)g * cg;
+            for (int i = 0; i < cg; i++) { s += r[i]; s2 += (double)r[i] * r[i]; }
+        }
+        double n = (double)HW * cg, mean = s / n, var = s2 / n - mean * mean;
+        if (var < 0) var = 0;
+        float inv = (float)(1.0 / sqrt(var + eps)), mf = (float)mean;
+        for (int p = 0; p < HW; p++) {
+            const float *r = x + (size_t)p * C + (size_t)g * cg; float *o = y + (size_t)p * C + (size_t)g * cg;
+            for (int i = 0; i < cg; i++) {
+                float t = (r[i] - mf) * inv * gn->g[g * cg + i] + gn->b[g * cg + i];
+                o[i] = act ? silu(t) : t;
+            }
+        }
+    }
+}
+
+/* One residual block: out = shortcut(x) + conv2(silu(norm2(conv1(silu(norm1(x)))))). out must not alias x. */
+static void vres_fwd(const Vae *v, const VRes *r, const float *x, int H, int W, float *out, float *t1, float *t2){
+    int HW = H * W;
+    gnorm_fwd(t1, x, &r->n1, HW, r->cin, v->groups, v->eps, 1);
+    conv_fwd(&r->c1, t1, H, W, t2);
+    gnorm_fwd(t1, t2, &r->n2, HW, r->cout, v->groups, v->eps, 1);
+    conv_fwd(&r->c2, t1, H, W, t2);
+    if (r->has_sc) conv_fwd(&r->sc, x, H, W, t1);
+    const float *s = r->has_sc ? t1 : x;
+    #pragma omp parallel for schedule(static)
+    for (int64_t i = 0; i < (int64_t)HW * r->cout; i++) out[i] = s[i] + t2[i];
+}
+
+/* The mid block's attention: one head of the channel width over all pixels, with a residual connection. */
+static void vattn_fwd(const Vae *v, const VAttn *a, float *x, int H, int W, float *t1, float *t2, float *t3, float *t4){
+    int HW = H * W, C = v->ch[0];
+    gnorm_fwd(t1, x, &a->gn, HW, C, v->groups, v->eps, 0);
+    linear(t2, t1, HW, &a->q); linear(t3, t1, HW, &a->k); linear(t4, t1, HW, &a->v);
+    /* queries in blocks: the score matrix is blocks x HW floats, not HW x HW */
+    int blk = (int)((256u << 20) / ((size_t)HW * 4)); if (blk < 64) blk = 64; if (blk > HW) blk = HW;
+    for (int q0 = 0; q0 < HW; q0 += blk) {
+        int n = blk < HW - q0 ? blk : HW - q0;
+        attention(t1 + (size_t)q0 * C, C, t2 + (size_t)q0 * C, C, n, t3, t4, C, HW, 1, 1, C, -1, NULL);
+    }
+    linear(t2, t1, HW, &a->o);
+    #pragma omp parallel for schedule(static)
+    for (int64_t i = 0; i < (int64_t)HW * C; i++) x[i] += t2[i];
+}
+
+/* z[latent_ch][gh][gw] (the decoder's input, NCHW: unpacked, de-normalised and unpatchified) -> image. rgb_f, when not NULL, receives the pixels as [3][H][W] in
+ * [-1, 1] before clamping (the reference's `decoded`); rgba, when not NULL, the bytes. H = 8 gh, W = 8 gw. */
+static int vae_decode(const Vae *v, const float *z, int gh, int gw, uint8_t *rgba, float *rgb_f){
+    int H = gh, W = gw;
+    size_t big = 0;
+    { int h = gh, w = gw; for (int b = 0; b < 4; b++) {
+          int cm = v->ch[b] > (b ? v->ch[b - 1] : v->ch[0]) ? v->ch[b] : (b ? v->ch[b - 1] : v->ch[0]);
+          size_t n = (size_t)h * w * cm; if (n > big) big = n; if (b < 3) { h *= 2; w *= 2; } } }
+    size_t nin = (size_t)gh * gw * v->latent_ch; if (nin > big) big = nin;
+    float *A = fmalloc(big), *Bf = fmalloc(big), *T1 = fmalloc(big), *T2 = fmalloc(big), *T3 = NULL, *T4 = NULL;
+    size_t mid = (size_t)gh * gw * v->ch[0];
+    T3 = fmalloc(mid); T4 = fmalloc(mid);
+    /* NCHW -> NHWC with the pipeline's un-scaling: z / scaling + shift */
+    #pragma omp parallel for schedule(static)
+    for (int p = 0; p < gh * gw; p++)
+        for (int c = 0; c < v->latent_ch; c++) A[(size_t)p * v->latent_ch + c] = z[(size_t)c * gh * gw + p] / v->scaling + v->shift;
+    if (v->has_pq) { conv_fwd(&v->pq, A, H, W, Bf); memcpy(A, Bf, (size_t)gh * gw * v->latent_ch * 4); }
+    conv_fwd(&v->in, A, H, W, Bf);                       /* Bf: [H][W][ch0] */
+    vres_fwd(v, &v->mid[0], Bf, H, W, A, T1, T2);
+    vattn_fwd(v, &v->att, A, H, W, T1, T2, T3, T4);
+    vres_fwd(v, &v->mid[1], A, H, W, Bf, T1, T2);
+    float *cur = Bf, *oth = A;
+    for (int b = 0; b < 4; b++) {
+        for (int r = 0; r < 3; r++) {
+            vres_fwd(v, &v->up[b][r], cur, H, W, oth, T1, T2);
+            float *t = cur; cur = oth; oth = t;
+        }
+        if (b < 3) {                                      /* nearest-neighbour 2x, then a 3x3 convolution */
+            int C = v->ch[b];
+            #pragma omp parallel for schedule(static)
+            for (int y = 0; y < 2 * H; y++)
+                for (int x = 0; x < 2 * W; x++)
+                    memcpy(oth + ((size_t)y * 2 * W + x) * C, cur + ((size_t)(y / 2) * W + x / 2) * C, (size_t)C * 4);
+            H *= 2; W *= 2;
+            conv_fwd(&v->upc[b], oth, H, W, cur);
+        }
+    }
+    gnorm_fwd(T1, cur, &v->nout, H * W, v->ch[3], v->groups, v->eps, 1);
+    conv_fwd(&v->out, T1, H, W, oth);                    /* oth: [H][W][3] */
+    if (rgb_f)
+        for (int c = 0; c < 3; c++) for (int p = 0; p < H * W; p++) rgb_f[(size_t)c * H * W + p] = oth[(size_t)p * 3 + c];
+    if (rgba)
+        for (int p = 0; p < H * W; p++) {
+            for (int c = 0; c < 3; c++) {
+                float t = (oth[(size_t)p * 3 + c] + 1.f) * 127.5f;
+                t = t < 0 ? 0 : t > 255 ? 255 : t;
+                rgba[(size_t)p * 4 + c] = (uint8_t)(t + 0.5f);
+            }
+            rgba[(size_t)p * 4 + 3] = 255;
+        }
+    free(A); free(Bf); free(T1); free(T2); free(T3); free(T4);
+    return 0;
+}
+
+/* ---- the latent layout, the schedule and the sampler ------------------------------------------------ */
+
+/* The model's latent is (C = 4 x VAE channels) maps of (H/16 x W/16) cells, flattened row-major into one token per cell. */
+static void flux2_img_ids(int gh, int gw, int64_t *ids, int t){
+    for (int r = 0; r < gh; r++) for (int c = 0; c < gw; c++) {
+        int64_t *p = ids + ((int64_t)r * gw + c) * 4;
+        p[0] = t; p[1] = r; p[2] = c; p[3] = 0;
+    }
+}
+/* tokens[Ni][C] (the sampler's x, after the loop) -> the VAE decoder's input z[C/4][2 gh][2 gw] (NCHW): undo the
+ * batch-norm normalisation per channel (x * std + mean), then split each cell's C channels into (C/4) x 2 x 2. */
+static void flux2_unpatch(const Vae *v, const float *tok, int gh, int gw, float *z){
+    int C = 4 * v->latent_ch, W2 = 2 * gw, plane = 4 * gh * gw;
+    #pragma omp parallel for schedule(static)
+    for (int n = 0; n < gh * gw; n++) {
+        int r = n / gw, c = n % gw;
+        for (int ch = 0; ch < C; ch++) {
+            float val = tok[(int64_t)n * C + ch] * v->bn_std[ch] + v->bn_mean[ch];
+            int c32 = ch / 4, py = (ch / 2) % 2, px = ch % 2;
+            z[(int64_t)c32 * plane + (int64_t)(2 * r + py) * W2 + 2 * c + px] = val;
+        }
+    }
+}
+
+/* The schedule: FlowMatchEulerDiscreteScheduler with dynamic exponential shifting. sigma[steps + 1] ends in 0; the
+ * transformer's timestep is sigma x 1000. mu comes from the image token count (the pipeline's empirical fit). */
+typedef struct { int steps; double mu; float sigma[257]; } Sched;
+static double flux2_mu(int image_seq_len, int num_steps){
+    const double a1 = 8.73809524e-05, b1 = 1.89833333, a2 = 0.00016927, b2 = 0.45666666;
+    if (image_seq_len > 4300) return a2 * image_seq_len + b2;
+    double m200 = a2 * image_seq_len + b2, m10 = a1 * image_seq_len + b1;
+    double a = (m200 - m10) / 190.0, b = m200 - 200.0 * a;
+    return a * num_steps + b;
+}
+static void sched_make(Sched *s, int image_seq_len, int steps){
+    s->steps = steps; s->mu = flux2_mu(image_seq_len, steps);
+    for (int i = 0; i < steps; i++) {
+        double t = steps == 1 ? 1.0 : 1.0 - (1.0 - 1.0 / steps) * i / (steps - 1);     /* linspace(1, 1/steps, steps) */
+        s->sigma[i] = (float)(exp(s->mu) / (exp(s->mu) + (1.0 / t - 1.0)));
+    }
+    s->sigma[steps] = 0.f;
+}
+
+/* the oracle's per-step check (a plain function: the engine is built with compilers that have no nested ones) */
+typedef struct { shards *R; int rc; int Ni, C; double lim; } StepCk;
+static void step_check(int i, const float *xs, void *ud);
+
+/* Euler sampling from the noise in x[Ni][C]: x += (sigma_next - sigma) * v. ref[Nr][C] and ref_ids[Nr][4] are the
+ * reference pictures' tokens (Nr = 0 for text to picture); they ride along in every step and only the first Ni rows
+ * of the prediction are used. txt_ids[Nt][4] and img_ids[Ni][4]. after(i, x) runs after step i; it may be NULL. */
+static void flux2_denoise(Dit *d, const float *txt, int Nt, const int64_t *txt_ids, float *x, int Ni,
+                          const int64_t *img_ids, const float *ref, int Nr, const int64_t *ref_ids, const Sched *s,
+                          void (*after)(int step, const float *x, void *ud), void *ud){
+    const int C = d->in_ch, N = Nt + Ni + Nr;
+    int64_t *ids = xmalloc(sizeof(int64_t) * (size_t)N * 4);
+    memcpy(ids, txt_ids, sizeof(int64_t) * (size_t)Nt * 4);
+    memcpy(ids + (int64_t)Nt * 4, img_ids, sizeof(int64_t) * (size_t)Ni * 4);
+    if (Nr) memcpy(ids + (int64_t)(Nt + Ni) * 4, ref_ids, sizeof(int64_t) * (size_t)Nr * 4);
+    float *in = fmalloc((size_t)(Ni + Nr) * C), *pred = fmalloc((size_t)(Ni + Nr) * C);
+    for (int i = 0; i < s->steps; i++) {
+        memcpy(in, x, (size_t)Ni * C * 4);
+        if (Nr) memcpy(in + (int64_t)Ni * C, ref, (size_t)Nr * C * 4);
+        dit_forward(d, txt, Nt, in, Ni + Nr, ids, s->sigma[i] * 1000.f, pred, NULL);
+        float dt = s->sigma[i + 1] - s->sigma[i];
+        #pragma omp parallel for schedule(static)
+        for (int64_t j = 0; j < (int64_t)Ni * C; j++) x[j] += dt * pred[j];
+        if (after) after(i, x, ud);
+    }
+    free(ids); free(in); free(pred);
+}
+
 /* ---- oracle: every stage against a reference dump (tools/flux2_ref.py) ---------------- */
 
 /* Compare a computed tensor with the reference: max abs error and the ratio of norms of the error and the reference. */
@@ -848,6 +1194,16 @@ static float *ref_tensor(shards *S, const char *name, int64_t *n){
 
 /* int8 weights keep a few percent; f32 weights (COLI_IMG_BITS=32) must match to summation order */
 static double oracle_limit(double f32, double bf16, double i8){ return g_bits == 32 ? f32 : g_bits == 16 ? bf16 : i8; }
+
+static void step_check(int i, const float *xs, void *ud){
+    StepCk *k = (StepCk *)ud; char nm[48]; int64_t nn = 0;
+    snprintf(nm, sizeof nm, "latent_step%d", i);
+    float *want = ref_tensor(k->R, nm, &nn);
+    if (!want || nn != (int64_t)k->Ni * k->C) { fprintf(stderr, "[oracle] %s: missing or the wrong size\n", nm); k->rc = 1; free(want); return; }
+    double r = cmp(nm, xs, want, (size_t)nn);
+    if (!(r < k->lim)) { fprintf(stderr, "[oracle] %s: rel %.3e is over %.1e\n", nm, r, k->lim); k->rc = 1; }
+    free(want);
+}
 
 static int run_oracle(const char *model, const char *refdir){
     shards R; memset(&R, 0, sizeof R);
@@ -955,6 +1311,67 @@ static int run_oracle(const char *model, const char *refdir){
             free(want);
         }
         free(tok); free(ids64); free(pred); free(lat0); free(tid); free(iid); free(tsr);
+    }
+
+    /* 4. the schedule, the loop from the reference's noise, and the VAE decode */
+    static Vae vae;
+    vae_config(&vae, model);
+    {
+        int64_t nl = 0, nti = 0, nii = 0, nsg = 0, nmu = 0;
+        st_tensor *lt = st_find(&R, "init_latent");
+        float *lat0 = ref_tensor(&R, "init_latent", &nl), *tid = ref_tensor(&R, "text_ids", &nti);
+        float *iid = ref_tensor(&R, "img_ids", &nii), *sgr = ref_tensor(&R, "sigmas", &nsg), *mur = ref_tensor(&R, "mu", &nmu);
+        if (!lat0 || !lt || lt->rank != 4 || !tid || !iid || !sgr || !mur || nsg < 2) { fprintf(stderr, "[oracle] bad dump for the loop\n"); return 1; }
+        int C = (int)lt->shape[1], gh = (int)lt->shape[2], gw = (int)lt->shape[3], Nt = TE_SEQ, Ni = gh * gw;
+        int steps = (int)nsg - 1;
+        Sched sc; sched_make(&sc, Ni, steps);
+        double smax = 0; for (int i = 0; i <= steps; i++) smax = fmax(smax, fabs((double)sc.sigma[i] - sgr[i]));
+        fprintf(stderr, "[oracle] %-26s %d steps, max|sigma err| %.2e, mu %.7f vs %.7f\n", "schedule", steps, smax, sc.mu, (double)mur[0]);
+        if (!(smax < 1e-6) || !(fabs(sc.mu - mur[0]) < 1e-6)) { fprintf(stderr, "[oracle] schedule: DIFFERENT\n"); rc = 1; }
+        float *x = fmalloc((size_t)Ni * C);
+        for (int n = 0; n < Ni; n++) for (int c = 0; c < C; c++) x[(int64_t)n * C + c] = lat0[(int64_t)c * Ni + n];
+        int64_t *tids = xmalloc(sizeof(int64_t) * (size_t)Nt * 4), *iids = xmalloc(sizeof(int64_t) * (size_t)Ni * 4), *mine = xmalloc(sizeof(int64_t) * (size_t)Ni * 4);
+        for (int i = 0; i < Nt * 4; i++) tids[i] = (int64_t)tid[i];
+        for (int i = 0; i < Ni * 4; i++) iids[i] = (int64_t)iid[i];
+        flux2_img_ids(gh, gw, mine, 0);
+        int ids_same = 1; for (int i = 0; i < Ni * 4; i++) ids_same &= mine[i] == iids[i];
+        fprintf(stderr, "[oracle] %-26s %s\n", "image position ids", ids_same ? "identical to the reference" : "DIFFERENT");
+        if (!ids_same) rc = 1;
+        StepCk ck = { &R, 0, Ni, C, oracle_limit(2e-5, 2e-5, 0.15) };
+        t0 = now_s();
+        flux2_denoise(&dit, emb_ref, Nt, tids, x, Ni, mine, NULL, 0, NULL, &sc, step_check, &ck);
+        fprintf(stderr, "[oracle] loop of %d steps %.1f s\n", steps, now_s() - t0);
+        if (ck.rc) rc = 1;
+
+        /* the decoder: the reference's own input first (the VAE alone), then ours from the loop's result */
+        vae_load(&vae, model);
+        int gh2 = 2 * gh, gw2 = 2 * gw;
+        int64_t nz = 0, nd = 0;
+        float *zr = ref_tensor(&R, "decoder_in", &nz), *dr = ref_tensor(&R, "decoded", &nd);
+        if (!zr || !dr || nz != (int64_t)vae.latent_ch * gh2 * gw2 || nd != 3LL * 8 * gh2 * 8 * gw2) { fprintf(stderr, "[oracle] bad decoder_in/decoded in the dump\n"); return 1; }
+        float *img = fmalloc((size_t)3 * 8 * gh2 * 8 * gw2);
+        t0 = now_s();
+        vae_decode(&vae, zr, gh2, gw2, NULL, img);
+        fprintf(stderr, "[oracle] VAE decode %.1f s\n", now_s() - t0);
+        double vlim = oracle_limit(1e-4, 1e-4, 1e-2);
+        double rv = cmp("vae decode (ref latent)", img, dr, (size_t)nd);
+        if (!(rv < vlim)) { fprintf(stderr, "[oracle] vae decode: rel %.3e is over %.1e\n", rv, vlim); rc = 1; }
+        float *z = fmalloc((size_t)vae.latent_ch * gh2 * gw2);
+        flux2_unpatch(&vae, x, gh, gw, z);
+        double rz = cmp("unpatch (our latent)", z, zr, (size_t)nz);
+        double zlim = oracle_limit(2e-5, 2e-5, 0.15);
+        if (!(rz < zlim)) { fprintf(stderr, "[oracle] unpatch: rel %.3e is over %.1e\n", rz, zlim); rc = 1; }
+        /* the reference's final packed latent through OUR unpatch: the layout and the batch-norm, exactly */
+        { char nm[48]; int64_t nn = 0; snprintf(nm, sizeof nm, "latent_step%d", steps - 1);
+          float *fin = ref_tensor(&R, nm, &nn);
+          if (fin && nn == (int64_t)Ni * C) {
+              flux2_unpatch(&vae, fin, gh, gw, z);
+              double r2 = cmp("unpatch (ref latent)", z, zr, (size_t)nz);
+              if (!(r2 < 1e-5)) { fprintf(stderr, "[oracle] unpatch of the reference's latent: rel %.3e\n", r2); rc = 1; }
+          } else rc = 1;
+          free(fin); }
+        free(zr); free(dr); free(img); free(z); free(x); free(tids); free(iids); free(mine);
+        free(lat0); free(tid); free(iid); free(sgr); free(mur);
     }
     free(emb_ref);
     fprintf(stderr, "[oracle] %s\n", rc ? "FAILED" : "all stages so far agree with the reference");
