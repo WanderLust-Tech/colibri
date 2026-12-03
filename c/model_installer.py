@@ -474,7 +474,10 @@ class Installer:
                 pass
 
     def _post_install(self, entry, model_dir):
-        """The catalog's steps after the files are down (a tokenizer file a checkpoint lacks)."""
+        """The catalog's steps after the files are down (a tokenizer file a checkpoint lacks, the folder's own id)."""
+        if entry.folder_id:
+            from family_registry import write_folder_identity
+            write_folder_identity(model_dir, entry.folder_id, entry.name)
         if not entry.post_install:
             return
         import setup_flow

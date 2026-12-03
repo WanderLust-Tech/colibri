@@ -2440,6 +2440,14 @@ def folder_identity(model_dir):
     return ident, (name if name and len(name) <= 80 and name.isprintable() else "")
 
 
+def write_folder_identity(model_dir, ident, name=""):
+    """Make the folder name itself (colibri-model-id.txt): for two catalog models of one family whose pipeline folders say
+    nothing of their size (FLUX.2 klein 9B and 4B). Refuses an id or a name folder_identity would not read back."""
+    if not _MODEL_ID_OK.fullmatch(ident or "") or (name and (len(name) > 80 or not name.isprintable())):
+        raise ValueError(f"not a model id and name colibri would read back: {ident!r}, {name!r}")
+    (Path(model_dir) / MODEL_ID_FILE).write_text("\n".join([ident] + ([name] if name else [])) + "\n", encoding="utf-8")
+
+
 def folder_model_id(model_dir):
     return folder_identity(model_dir)[0]
 

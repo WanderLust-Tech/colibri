@@ -85,7 +85,7 @@ the engine caught by the tests, and the real checkpoints held to the pipeline th
 ## Download
 
 `FLUX.2-klein-9B` is in `~/colibri-models/flux2-klein-9b` (the folder layout of the repo: `transformer/`, `text_encoder/`,
-`tokenizer/`, `vae/`, `scheduler/`; the repo's single-file copy of the transformer at the root is not needed). About 32 GB.
+`tokenizer/`, `vae/`, `scheduler/`; the repo's single-file copy of the transformer at the root is not needed). About 35 GB (the 4B: 16 GB).
 
 ## Measured so far (2026-12-03, CPU only, int8 weights, 24-core i9, 512x512, 4 steps)
 

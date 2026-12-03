@@ -1656,6 +1656,9 @@ def _maybe_windows_transport(ui, entry, files, token, via_windows):
 def run_post_install(entry, launcher_dir, model_dir, ui):
     """The catalog's post-download steps: (tool under tools/, file it creates).
     A step whose file is already there is done."""
+    if entry and entry.folder_id:
+        from family_registry import write_folder_identity
+        write_folder_identity(model_dir, entry.folder_id, entry.name)
     for tool, creates in (entry.post_install if entry else ()):
         if os.path.exists(os.path.join(model_dir, creates)):
             continue

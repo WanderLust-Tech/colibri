@@ -148,7 +148,7 @@ Mixture-of-Experts モデルは、ディスク上では巨大でも、1 トー�
 | Qwen3-Coder-30B-A3B：コードとツール呼び出し、思考モードなし | `qwen3-coder-30b` | 19 GB | 8 / 18 GB | CUDA、Vulkan（内蔵 GPU も） | 全エキスパートを RAM に置いて 8.5-9.6 tok/s、レイヤーあたり 32 個で 5.1（A、CPU） |
 | **Qwen-Image-2.1**：テキストから画像、非商用ライセンス | `qwen-image-2.1` | 33 GB | 12 / 18 GB | Vulkan | 768x512 の画像 1 枚に 2 分 40 秒（Zen 4 の 8 コア、CPU） |
 | **Z-Image-Turbo**：テキストから画像、Apache-2.0 ライセンス、より軽い画像モデル | `z-image-turbo` | 33 GB | 10 / 14 GB | Vulkan | 768x768 の画像 1 枚、RTX 5090 でデノイズ 13 秒（1 ステップ 1.4 秒）、CPU（24 コアの i9）で 171 秒 |
-| **FLUX.2 klein 9B**：テキストから画像、非商用ライセンス（4B は Apache-2.0） | `flux2-klein-9b` | 32 GB | 16 / 24 GB | Vulkan | RTX 5090 で 1024x1024 の画像 1 枚が 28 秒（4 ステップ）、CPU では 512x512 で 99 秒（24 コア i9） |
+| **FLUX.2 klein 9B**：テキストから画像、非商用ライセンス（4B は Apache-2.0） | `flux2-klein-9b` | 35 GB | 16 / 24 GB | Vulkan | RTX 5090 で 1024x1024 の画像 1 枚が 28 秒（4 ステップ）、CPU では 512x512 で 99 秒（24 コア i9） |
 | **ACE-Step 1.5**：テキストから音楽、MIT ライセンス | `ace-step-1.5` | 6.4 GB | 9 / 12 GB | CPU | 10 秒の曲を 16 秒で（24 コアの i9、CPU） |
 | **Qwen3-Embedding-0.6B**：テキストから検索用のベクトル、Apache-2.0 ライセンス（4B と 8B もあります） | `qwen3-embedding-0.6b` | 1.2 GB | 2 / 4 GB | CPU | 24 トークンの文 64 件を 2.6 秒で（24 コアの i9、CPU） |
 | **Qwen3-Reranker-0.6B**：クエリへの答えとしての良さで文書を並べ替え、Apache-2.0 ライセンス（4B と 8B もあります） | `qwen3-reranker-0.6b` | 1.2 GB | 2 / 4 GB | CPU | 約 25 トークンの文書 64 件を 10.6 秒で（24 コアの i9、CPU） |

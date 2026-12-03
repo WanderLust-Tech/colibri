@@ -66,6 +66,10 @@ class CatalogModel:
     subdir: str = ""
     strip: str = ""
     check: tuple = ()
+    # The folder names itself with this id (and the catalog name) once installed: colibri-model-id.txt. For models of one family
+    # whose folders carry nothing that tells them apart (a diffusers pipeline: FLUX.2 klein 9B and 4B), which would all get the
+    # family's one id.
+    folder_id: str = ""
 
 
 CATALOG = (
@@ -180,23 +184,23 @@ CATALOG = (
         prebuilt_since="2.2.0", doc="docs/zimage.md"),
     CatalogModel(
         id="flux2-klein-9b", family="flux2", name="FLUX.2 [klein] 9B",
-        repo="black-forest-labs/FLUX.2-klein-9B", disk_gb=32.4,
+        repo="black-forest-labs/FLUX.2-klein-9B", disk_gb=34.7,
         # docs/flux2.md: the weights held as int8 are 5.2 GB (the text encoder's first 27 layers) + 8.8 GB (transformer)
         # + 0.2 GB (VAE decoder): 14 GB resident for a 1024x1024 picture, the text encoder on demand leaves 9 GB between prompts.
         ram_min_gb=16, ram_good_gb=24, dense_gb=8.8, rank=2, size_class="small",
         modality="image", summary="text to image in 4 steps (pictures, not chat); newer and sharper than Z-Image-Turbo",
         license_note="FLUX Non-Commercial License: non-commercial use only; the repository is gated (accept its terms on huggingface.co and sign in with a token)",
         # the repository also holds a single-file copy of the transformer (17 GB) and its gallery pictures; the engine reads neither
-        exclude=("flux-2-klein-*.safetensors", "*.jpg"),
+        exclude=("flux-2-klein-*.safetensors", "*.jpg"), folder_id="flux2-klein-9b-colibri",
         prebuilt_since="2.3.0", doc="docs/flux2.md"),
     CatalogModel(
         id="flux2-klein-4b", family="flux2", name="FLUX.2 [klein] 4B",
-        repo="black-forest-labs/FLUX.2-klein-4B", disk_gb=14.9,
+        repo="black-forest-labs/FLUX.2-klein-4B", disk_gb=16.0,
         # docs/flux2.md: 2.7 GB (text encoder) + 3.7 GB (transformer) + 0.2 GB (VAE decoder) as int8: 6.4 GB resident.
         ram_min_gb=8, ram_good_gb=12, dense_gb=3.7, rank=1, size_class="small",
         modality="image", summary="text to image in 4 steps (pictures, not chat); the small klein",
         license_note="Apache-2.0",
-        exclude=("flux-2-klein-*.safetensors", "*.jpg"),
+        exclude=("flux-2-klein-*.safetensors", "*.jpg"), folder_id="flux2-klein-4b-colibri",
         prebuilt_since="2.3.0", doc="docs/flux2.md"),
     CatalogModel(
         id="ace-step-1.5", family="ace_step", name="ACE-Step 1.5",
