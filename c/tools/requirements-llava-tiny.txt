@@ -1,0 +1,11 @@
+# Pinned dependencies for the JoyCaption tiny oracle (tools/make_llava_tiny.py): the versions the reference was generated with
+# (the tiny fixture was made with transformers 5.24.1 and torch 2.15; LlavaForConditionalGeneration and SiglipVisionModel are in
+# every transformers 5 release).
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.15.0+cpu; sys_platform != "darwin"
+torch==2.15.0; sys_platform == "darwin"
+safetensors==0.8.0
+transformers==5.23.0
+tokenizers==0.23.3
+numpy
+pillow

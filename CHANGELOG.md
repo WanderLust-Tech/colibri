@@ -5,6 +5,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### JoyCaption Beta One: a picture in, a caption out (`c/joycaption`)
+
+A captioning model, from fancyfeast's Hugging Face checkpoint as it is: a SigLIP tower, a projector and Llama 3.1 8B quantized to int8 while loading, served as an ordinary
+chat model with picture input (`coli model install joycaption-beta-one`; the dashboard, `coli chat`, the extension and any OpenAI client attach a picture and ask for a long
+description, a short one, a Stable Diffusion or MidJourney prompt or Danbooru tags). It is the fork's first dense Llama engine. Held to transformers on a tiny model stage by stage
+and, on the real weights, a caption word for word equal to bf16 transformers'; a picture and a 787-token prompt take 5.6 s on an RTX 5090 and the answer comes at 21 tokens
+a second (2.6 on the CPU). One picture per conversation, no tools. See [docs/joycaption.md](docs/joycaption.md).
+
 ### FLUX.2 klein text to picture (`c/flux2`, 9B and 4B)
 
 A third picture model, from black-forest-labs' diffusers checkpoints, read as they are and quantized to int8 while loading: the 9B

@@ -250,6 +250,7 @@ Known limitations, current build:
 | Qwen3.6 and Qwen3-Coder (family `qwen36`) | yes | yes | native `<tool_call>`/`<tool_response>` blocks, the same XML-ish form as Qwen3.8; Qwen3-Coder's own `<function=…><parameter=…>` calls inside them |
 | Qwen3.8-Flash-Next | yes | yes | native `<tool_call>`/`<tool_response>` blocks |
 | Gemma 4 | yes | yes | native `<|tool>` declarations, `<|tool_call>call:f{key:<|"|>value<|"|>}` calls and `<|tool_response>` results; pictures (`image_url`) on every size, WAV audio (`input_audio`) on the E2B and E4B |
+| JoyCaption Beta One | no | no | active tool declarations/choices return HTTP 400 (a captioner: Llama 3 turns, no tool syntax) |
 | OLMoE | no | no | active tool declarations/choices return HTTP 400 |
 
 The columns above and below are held to the code: `c/tests/test_family_registry.py` asks each family's renderer whether it
@@ -279,6 +280,7 @@ The gateway holds a tool call back while the model writes it and parses it from 
 | Qwen3.6 and Qwen3-Coder (family `qwen36`) | yes, constrained: only tokens that keep the answer inside the grammar are chosen, so it is valid JSON ([json-mode.md](json-mode.md)) | yes, when the checkpoint ships a vision tower | no |
 | Qwen3.8-Flash-Next | no (HTTP 400) | yes | no |
 | Gemma 4 | yes, constrained: only tokens that keep the answer inside the grammar are chosen, so it is valid JSON ([json-mode.md](json-mode.md)) | yes, on every size | WAV in a chat message (`input_audio`), E2B and E4B only |
+| JoyCaption Beta One | no (HTTP 400) | yes, one picture per conversation, in the first user message | no |
 | OLMoE | no (HTTP 400) | no | no |
 
 "Pictures in" means the gateway can expand them for the family; whether the checkpoint being served loaded its vision tower is

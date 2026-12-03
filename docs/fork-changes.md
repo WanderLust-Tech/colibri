@@ -49,7 +49,8 @@ the clone that serves port 8000):
 | Dashboard: Runs on and Turn off/on per model | `7ae38131` | yes | yes | yes (2026-11-10): `web/dist` rebuilt in the live clone |
 | `context_length` on the model card | `26af52c9` | yes | yes | yes (2026-11-10): `gemma4.exe` and `qwen36.exe` relinked, router restarted |
 | Z-Image-Turbo (text to picture) | `feat/zimage` | yes (`6a506de9`) | yes | yes (2026-11-18), 2.21 |
-| FLUX.2 klein 9B and 4B (text to picture and editing with reference pictures) | local main (2026-12-03) | no | yes | text to picture yes (2026-12-03); editing no, 2.45 |
+| FLUX.2 klein 9B and 4B (text to picture and editing with reference pictures) | local main (2026-12-03) | yes (`0174bb79`) | yes | yes (2026-12-03: text to picture, then editing); both models uninstalled the same day (the user found the pictures mundane), the code stays, 2.45 |
+| JoyCaption Beta One (a picture in, a caption out; `joycaption.c`, family `joycaption`) | local main (2026-12-04) | no | no | no, 2.46 |
 | Installing and removing models while it runs (`coli model install`, router API, dashboard) | `feat/model-installer` | yes (`6b0e6432`) | yes | yes (2026-11-19), 2.22 |
 | Embeddings, `/v1/embeddings` (Qwen3-Embedding) | `feat/embeddings` | yes (`a6a2407a`) | yes | yes (2026-11-20), 2.23 |
 | Reranking, `/v1/rerank` (Qwen3-Reranker); shared start; `coli embed` and `coli rerank` | `feat/reranker`, `feat/rerank-prefix` | yes (`ea3f4bda`, `f29d170c`) | yes | yes (2026-11-20), 2.24, 2.25 |
@@ -989,6 +990,25 @@ reading ran at 87 tok/s. The Qwen engine had put its experts into the same frame
 - **Not done**: prompt reading (a 1.6k-token prompt still takes 14-20 s, a 6.2k-token one 109 s, against 1.3 s for the same size on Qwen3-Coder): the chain takes one row,
   so a prompt chunk goes through the per-matrix path (idea I1; done in 2.46); and the remaining gap between the device's own time and the step's wall time is the dispatches' gaps
   (about 670 small ones a token).
+
+### 2.46 JoyCaption Beta One (local main, 2026-12-04; not pushed, not deployed)
+
+- **A captioning model**, `c/joycaption.c` ([joycaption.md](joycaption.md)): fancyfeast's LLaVA (a SigLIP2 so400m tower, a GELU projector, Llama 3.1 8B),
+  read from the Hugging Face checkpoint as it is. The first chat engine in the fork for a dense Llama: the vision tower (27 layers read at
+  `hidden_states[-2]`, 729 tokens a picture; the patch convolution drops the 6 pixels that 384 = 27 x 14 + 6 leaves), the projector, and the decoder
+  with GQA, the llama3 RoPE scaling and a KV cache, written beside `flux2.c` (its weights and matrix kernels) and `gemma4.c` (its mux serve loop,
+  prefix reuse keyed on a picture's pixels). Int8 rows by default; the matrices go to the Vulkan card one by one.
+- **Held to transformers**: a tiny random LLaVA in the release's layout and its float32 reference (`tools/make_llava_tiny.py`; the engine's `--ref` oracle:
+  tower 4e-7, projector 6e-7, prefill and chunked logits 6e-7, ten decode steps 1e-6 with identical greedy tokens, a text-only prompt 4e-7), 40 mutations
+  of the engine (all caught but a uniform position shift, which RoPE does not see), the tokenizer on the real Llama 3 file (82 strings identical), the preprocessor against `SiglipImageProcessor` (max difference 0 on nine
+  pictures), the chat template against the release's byte for byte, and on the real weights a 40-token caption word for word equal to bf16 transformers'.
+- **The surfaces**: a `joycaption` family (model type `llava`; the engine refuses a LLaVA with another tower or language model by name), a catalog entry
+  (`coli model install joycaption-beta-one`, rank 0 so `coli setup` never recommends a captioner as the chat model), the gateway's template and picture
+  hooks (`llava_chat.py`, `tools/llava_image.py`, `render_chat_joycaption`, `expand_joycaption_images`: one picture in the first user message, the engine's
+  own token count in the prompt, no tools), the READMEs and the site, the CI job `joycaption-tiny-check`. The dashboard, router and extension needed no change.
+- Measured on the RTX 5090: a picture and a 787-token prompt read in 5.6 s the first time, then 21 tokens a second; 2.6 on the CPU.
+- Open: a decode chain on the card (the whole step in one submission; 60 to 100 tokens a second is what an 8B should do), the tower on the card, JSON mode
+  and tools, several pictures, caption modes in the dashboard.
 
 ### 2.45 FLUX.2 klein (local main, 2026-12-03; not pushed, not deployed)
 

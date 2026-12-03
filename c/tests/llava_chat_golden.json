@@ -1,0 +1,55 @@
+[
+ {
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a helpful image captioner."
+   },
+   {
+    "role": "user",
+    "content": "Write a long descriptive caption for this image in a formal tone."
+   }
+  ],
+  "hf": "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\nCutting Knowledge Date: December 2023\nToday Date: 26 July 2024\n\nYou are a helpful image captioner.<|eot_id|><|start_header_id|>user<|end_header_id|>\n\n<|reserved_special_token_70|><|reserved_special_token_69|><|reserved_special_token_69|><|reserved_special_token_69|><|reserved_special_token_71|>Write a long descriptive caption for this image in a formal tone.<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
+ },
+ {
+  "messages": [
+   {
+    "role": "user",
+    "content": "  Describe it.  "
+   }
+  ],
+  "hf": "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\nCutting Knowledge Date: December 2023\nToday Date: 26 July 2024\n\n<|eot_id|><|start_header_id|>user<|end_header_id|>\n\n<|reserved_special_token_70|><|reserved_special_token_69|><|reserved_special_token_69|><|reserved_special_token_69|><|reserved_special_token_71|>Describe it.  <|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
+ },
+ {
+  "messages": [
+   {
+    "role": "user",
+    "content": "Caption <|reserved_special_token_69|> this"
+   }
+  ],
+  "hf": "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\nCutting Knowledge Date: December 2023\nToday Date: 26 July 2024\n\n<|eot_id|><|start_header_id|>user<|end_header_id|>\n\n<|reserved_special_token_70|><|reserved_special_token_69|><|reserved_special_token_69|><|reserved_special_token_69|><|reserved_special_token_71|>Caption  this<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
+ },
+ {
+  "messages": [
+   {
+    "role": "system",
+    "content": ""
+   },
+   {
+    "role": "user",
+    "content": "Generate only comma-separated Danbooru tags (lowercase_underscores).\n\nNo extra text."
+   }
+  ],
+  "hf": "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\nCutting Knowledge Date: December 2023\nToday Date: 26 July 2024\n\n<|eot_id|><|start_header_id|>user<|end_header_id|>\n\n<|reserved_special_token_70|><|reserved_special_token_69|><|reserved_special_token_69|><|reserved_special_token_69|><|reserved_special_token_71|>Generate only comma-separated Danbooru tags (lowercase_underscores).\n\nNo extra text.<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
+ },
+ {
+  "messages": [
+   {
+    "role": "user",
+    "content": "x\ny\n\nz"
+   }
+  ],
+  "hf": "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\nCutting Knowledge Date: December 2023\nToday Date: 26 July 2024\n\n<|eot_id|><|start_header_id|>user<|end_header_id|>\n\n<|reserved_special_token_70|><|reserved_special_token_69|><|reserved_special_token_69|><|reserved_special_token_69|><|reserved_special_token_71|>x\ny\n\nz<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
+ }
+]

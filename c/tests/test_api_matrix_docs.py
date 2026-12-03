@@ -19,7 +19,7 @@ API_MD = C_DIR.parent / "docs" / "api.md"
 # What the first cell of a row begins with -> the family it describes. Longest first, so "DeepSeek V4.1" is not read as V4.
 ROWS = (("DeepSeek V4.1", "deepseek_v41"), ("DeepSeek V4", "deepseek_v4"), ("GLM-5.2", "glm"), ("GLM-5.3-Flash", "glm53"),
         ("Inkling", "inkling"), ("Kimi K3", "kimi"), ("MiMo-V2.6", "mimo"), ("Qwen3.6", "qwen36"),
-        ("Qwen3.8-Flash-Next", "qwen38"), ("Gemma 4", "gemma4"), ("OLMoE", "olmoe"))
+        ("Qwen3.8-Flash-Next", "qwen38"), ("Gemma 4", "gemma4"), ("JoyCaption", "joycaption"), ("OLMoE", "olmoe"))
 
 
 def table_after(heading):

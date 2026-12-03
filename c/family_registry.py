@@ -1053,6 +1053,23 @@ def _inkling_expert_inventory(name, size, config, _dtype=None):
     return tuple((layer, expert, per_expert) for expert in range(experts))
 
 
+def _joycaption_geometry(config, context, _model_dir):
+    """JoyCaption (a LLaVA checkpoint: a SigLIP tower, a projector and Llama 3.1): a dense model whose state is the keys and
+    values of the conversation, float32 for every layer and every position (joycaption.c), and what a forward pass holds
+    besides: a prompt chunk of 256 rows through the widest matrix, the tower's picture (729 tokens, 4304 wide) and the logits row."""
+    layers = _required_int(config, "num_hidden_layers", "joycaption")
+    heads = _required_int(config, "num_attention_heads", "joycaption")
+    nkv = _optional_int(config, "num_key_value_heads", heads, 1)
+    hidden = _required_int(config, "hidden_size", "joycaption")
+    head_dim = _optional_int(config, "head_dim", hidden // heads, 1)
+    ff = _required_int(config, "intermediate_size", "joycaption")
+    vocab = _required_int(config, "vocab_size", "joycaption")
+    state = layers * context * nkv * head_dim * 2 * 4
+    chunk = 256
+    workspace = chunk * max(ff, hidden, heads * head_dim) * 4 * 6 + vocab * 4 + 729 * 4304 * 4 * 6
+    return PlannerGeometry(state, 0, workspace, 0, dense=True)
+
+
 def _gemma4_geometry(config, context, _model_dir):
     """Gemma 4 (the mixture-of-experts one): the keys and values of a conversation, and what the forward
     pass holds besides.
@@ -1639,6 +1656,39 @@ FAMILIES = (
         has_cli_adapter=False,
         supports_accelerator=False,
         tune_prompt_template="<bos><|turn>user\n{prompt}<turn|>\n<|turn>model\n<|channel>thought\n<channel|>",
+    ),
+    FamilyDescriptor(
+        id="joycaption",
+        # fancyfeast/llama-joycaption-beta-one-hf-llava: model_type "llava", a SigLIP vision tower and Llama 3.1 8B. The engine
+        # refuses a LLaVA checkpoint with another tower or another language model, by name, when it loads.
+        model_types=("llava",),
+        display_name="JoyCaption Beta One",
+        display_scale="8B",
+        engine_artifact="joycaption",
+        engine_aliases=(),
+        engine_group="joycaption",
+        internal_arch="joycaption",
+        build_target="joycaption",
+        process_names=("joycaption",),
+        default_model_id="joycaption-beta-one-colibri",
+        cli_adapter="joycaption",
+        gateway_adapter="joycaption",
+        planner_id="joycaption",
+        planner_geometry=_joycaption_geometry,
+        planner_unsupported_reason="",
+        expert_inventory=lambda _name, _size, _config, _dtype=None: (),
+        # the checkpoint's bf16 matrices are read as int8 rows (the tower and the projector as f32, the embedding as it is):
+        # about 8.6 GB resident for the 17 GB on disk
+        dense_load_ratio=lambda on_disk: on_disk * 0.62,
+        config_section="text_config",
+        limits=FamilyLimits(8192, 131072, 1024, 4096, 16, 0, "CTX"),
+        capabilities=FamilyCapabilities(False, False, False, False, image=True),
+        has_gateway_adapter=True,
+        # coli run stays unwired, as for Gemma 4: chat, serve and web reach it through the gateway
+        has_cli_adapter=False,
+        supports_accelerator=False,
+        tune_prompt_template=("<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\n{prompt}<|eot_id|>"
+                              "<|start_header_id|>assistant<|end_header_id|>\n\n"),
     ),
     FamilyDescriptor(
         id="deepseek_v4",

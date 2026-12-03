@@ -558,7 +558,7 @@ jobs:
         run: |
           cd c
           rc=0
-          ENGINES="colibri glm53 inkling kimi_k3 olmoe qwen36 qwen38 deepseek_v41 mimo gemma4 qwenimage zimage flux2 acestep qwen3embed qwen3asr qwen3tts laya gliner_decide"
+          ENGINES="colibri glm53 inkling kimi_k3 olmoe qwen36 qwen38 deepseek_v41 mimo gemma4 qwenimage zimage flux2 joycaption acestep qwen3embed qwen3asr qwen3tts laya gliner_decide"
           if [ "${{ matrix.v4 }}" = "1" ]; then ENGINES="$ENGINES deepseek-v4"; fi
           for t in $ENGINES; do
             echo "::group::$t"
@@ -1605,6 +1605,46 @@ jobs:
           fi
           grep -q "all stages so far agree with the reference" flux2-san.log
 
+  joycaption-tiny-check:
+    name: JoyCaption tiny oracle (SigLIP tower, projector, Llama and its tokenizer vs transformers) and the serve tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: c/tools/requirements-llava-tiny.txt
+      - name: Install the pinned reference
+        run: pip install -r c/tools/requirements-llava-tiny.txt
+      - name: Every stage against transformers, from the reference input of that stage
+        run: |
+          cd c
+          # A tiny random LLaVA in the release's layout (a 4-layer SigLIP read at hidden_states[-2], a projector, a 3-layer Llama with
+          # GQA and the llama3 rope scaling, a toy tokenizer with Llama 3's specials) and its float32 reference computed from what
+          # is on disk. With JC_BITS=16 the engine computes on exactly those weights, so each stage must match to summation order;
+          # the engine exits non-zero on a mismatch.
+          python3 tools/make_llava_tiny.py llava_tiny
+          make joycaption
+          JC_BITS=16 ./joycaption --model llava_tiny --ref llava_tiny/ref
+      - name: The shipping defaults (int8 weights), the serve protocol and the gateway
+        run: |
+          cd c
+          ./joycaption --model llava_tiny --ref llava_tiny/ref
+          JOYCAPTION_TINY=llava_tiny python3 -m unittest -v tests.test_joycaption_engine_serve tests.test_joycaption_gateway tests.test_llava_chat
+      - name: The oracle and the serve tests again under ASan and UBSan
+        run: |
+          cd c
+          make -B joycaption EXTRA_CFLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -g"
+          export ASAN_OPTIONS=detect_leaks=0:detect_stack_use_after_return=0 UBSAN_OPTIONS=print_stacktrace=1 OMP_NUM_THREADS=2
+          JC_BITS=16 ./joycaption --model llava_tiny --ref llava_tiny/ref > joy-san.log 2>&1 || true
+          JOYCAPTION_TINY=llava_tiny python3 -m unittest tests.test_joycaption_engine_serve >> joy-san.log 2>&1 || true
+          if grep -qE "ERROR: AddressSanitizer|runtime error:" joy-san.log; then
+            cat joy-san.log
+            exit 1
+          fi
+          grep -q "all stages agree with the reference" joy-san.log
+
   acestep-tiny-check:
     name: ACE-Step tiny oracle (VAE decoder, DiT, text encoder and the whole pipeline vs upstream's own handler)
     runs-on: ubuntu-latest
@@ -2153,7 +2193,7 @@ jobs:
       # rieseguiva un binario non strumentato. Uno di quei test era rosso da
       # settimane senza che nessuno potesse vederlo.
       - name: Build the engines those tests exercise
-        run: make -C c kimi_k3 inkling colibri olmoe qwen38 qwen36 deepseek_v41 qwenimage zimage flux2
+        run: make -C c kimi_k3 inkling colibri olmoe qwen38 qwen36 deepseek_v41 qwenimage zimage flux2 joycaption
       - name: Python test suite
         run: cd c && python3 -m unittest discover -s tests -p 'test_*.py'
 

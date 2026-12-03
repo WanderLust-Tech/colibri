@@ -470,6 +470,15 @@ cd colibri
           <span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></svg>flux2.c</span></div>
         <div class="mget"><code>hf download black-forest-labs/FLUX.2-klein-9B --local-dir ~/Models/FLUX.2-klein-9B --exclude "flux-2-klein-*.safetensors" "*.jpg"</code><button class="cp" type="button">copy</button></div>
       </article>
+      <article class="mrow" data-find="joycaption joy caption llama llava siglip caption captioning describe picture image to text vision danbooru tags stable diffusion prompt joycaption.c int8 dense uncensored" data-tags="dense int8 vision setup">
+        <h3><a href="https://github.com/JustVugg/colibri/blob/main/docs/joycaption.md">joycaption-beta-one</a></h3>
+        <p class="d">JoyCaption Beta One: a picture in, a description out (a long caption, a straightforward one, a Stable Diffusion or MidJourney prompt, Danbooru tags), and a chat about the picture. A SigLIP tower and Llama 3.1 8B read straight from the Hugging Face checkpoint and quantized to int8 while loading; the engine's output matches transformers' word for word. A picture and a 787-token prompt are read in 5.6 s on an RTX 5090, then 21 tokens a second; the CPU manages 2.6. Under the Llama 3.1 community licence, not gated.</p>
+        <div class="tg"><span class="s">setup</span><span class="b">dense</span><span class="e">int8</span><span class="g">vision</span><span class="g">Llama 3.1 licence</span></div>
+        <div class="mm"><span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M9 9h6v6H9z"/></svg>image to text</span>
+          <a href="https://huggingface.co/fancyfeast/llama-joycaption-beta-one-hf-llava"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M12 3v12m0 0 4-4m-4 4-4-4M4 19h16"/></svg>official, 17 GB, no conversion</a>
+          <span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></svg>joycaption.c</span></div>
+        <div class="mget"><code>coli model install joycaption-beta-one</code><button class="cp" type="button">copy</button></div>
+      </article>
       <article class="mrow" data-find="laya convai innovations laya.c decision system one jev modernbert english" data-tags="decision">
         <h3><a href="https://github.com/JustVugg/colibri/blob/main/docs/laya.md">laya</a></h3>
         <p class="d">A decision model: a state and typed questions in, a calibrated probability for every option out, in one forward pass. Served on POST /v1/systemone; 219 ms for one question on a laptop CPU, in 1.7 GB of RAM. English.</p>

@@ -219,6 +219,7 @@ Hugging Face indica per ciascun repository.
 | **Qwen-Image-2.1**: da testo a immagine, licenza non commerciale | `qwen-image-2.1` | 33 GB | 12 / 18 GB | Vulkan | un'immagine 768x512 in 2 min 40 s (8 core Zen 4, CPU) |
 | **Z-Image-Turbo**: da testo a immagine, licenza Apache-2.0, il modello di immagini più leggero | `z-image-turbo` | 33 GB | 10 / 14 GB | Vulkan | un'immagine 768x768, 13 s di denoising su una RTX 5090 (1,4 s a passo), 171 s su CPU (i9 a 24 core) |
 | **FLUX.2 klein 9B**: da testo a immagine, licenza non commerciale (anche il 4B, Apache-2.0) | `flux2-klein-9b` | 35 GB | 16 / 24 GB | Vulkan | un'immagine 1024x1024 in 28 s su una RTX 5090 (4 passi), 99 s su CPU a 512x512 (i9 a 24 core) |
+| **JoyCaption Beta One**: descrive le immagini (didascalie, prompt Stable Diffusion, tag) e ci conversa, senza censura, licenza della comunità Llama 3.1 | `joycaption-beta-one` | 17 GB | 12 / 16 GB | Vulkan | un'immagine e un prompt di 787 token letti in 5,6 s, poi 21 token al secondo su una RTX 5090; 2,6 token al secondo su CPU |
 | **ACE-Step 1.5**: da testo a musica, licenza MIT | `ace-step-1.5` | 6.4 GB | 9 / 12 GB | CPU | 10 s di musica in 16 s (i9 a 24 core, CPU) |
 | **Qwen3-Embedding-0.6B**: da testo a vettori per la ricerca, licenza Apache-2.0 (anche 4B e 8B) | `qwen3-embedding-0.6b` | 1.2 GB | 2 / 4 GB | CPU | 64 testi da 24 token in 2,6 s (i9 a 24 core, CPU) |
 | **Qwen3-Reranker-0.6B**: ordina i documenti per quanto rispondono a una query, licenza Apache-2.0 (anche 4B e 8B) | `qwen3-reranker-0.6b` | 1.2 GB | 2 / 4 GB | CPU | 64 documenti da circa 25 token in 10,6 s (i9 a 24 core, CPU) |
@@ -707,6 +708,7 @@ c/
 ├── qwenimage.c           Qwen-Image-2.1  (make qwenimage)
 ├── zimage.c              Z-Image  (make zimage)
 ├── flux2.c               FLUX.2 klein  (make flux2)
+├── joycaption.c          JoyCaption (SigLIP + Llama 3.1 captioner)  (make joycaption)
 ├── acestep.c             ACE-Step 1.5  (make acestep)
 ├── qwen3embed.c          Qwen3-Embedding and Qwen3-Reranker  (make qwen3embed)
 ├── qwen3asr.c            Qwen3-ASR  (make qwen3asr)

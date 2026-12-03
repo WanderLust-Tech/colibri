@@ -70,6 +70,9 @@ class CatalogModel:
     # whose folders carry nothing that tells them apart (a diffusers pipeline: FLUX.2 klein 9B and 4B), which would all get the
     # family's one id.
     folder_id: str = ""
+    # coli setup's default is the most capable text model that fits. False for a model that is text in the catalogue's sense (a
+    # chat model with picture input) but not the one to start with: JoyCaption captions pictures.
+    recommend: bool = True
 
 
 CATALOG = (
@@ -202,6 +205,15 @@ CATALOG = (
         license_note="Apache-2.0",
         exclude=("flux-2-klein-*.safetensors", "*.jpg"), folder_id="flux2-klein-4b-colibri",
         prebuilt_since="2.3.0", doc="docs/flux2.md"),
+    CatalogModel(
+        id="joycaption-beta-one", family="joycaption", name="JoyCaption Beta One",
+        repo="fancyfeast/llama-joycaption-beta-one-hf-llava", disk_gb=17.0,
+        # docs/joycaption.md: the Llama 3.1 8B as int8 rows (8.6 GB with the embedding, the tower and the projector), plus the
+        # conversation's keys and values (2 GB at the default 8192 tokens) and a picture's working memory.
+        ram_min_gb=12, ram_good_gb=16, dense_gb=8.6, rank=0, size_class="small", recommend=False,
+        summary="describes pictures (captions, Stable Diffusion prompts, tags) and chats about them; SigLIP + Llama 3.1 8B, uncensored, not a general chat model",
+        license_note="Llama 3.1 Community License (not gated; attribution and the acceptable-use policy apply)",
+        prebuilt_since="2.3.0", doc="docs/joycaption.md"),
     CatalogModel(
         id="ace-step-1.5", family="ace_step", name="ACE-Step 1.5",
         repo="ACE-Step/Ace-Step1.5", disk_gb=6.4,
@@ -473,7 +485,7 @@ def recommend(ram_total, disk_free, *, os_name="linux", machine="x86_64",
                                 already_downloaded=downloaded.get(entry.id, 0))
         rows.append({"entry": entry, "status": status, "reason": reason,
                      "fits": status in ("good", "tight"), "recommended": False})
-    text = [r for r in rows if r["fits"] and r["entry"].modality == "text"]
+    text = [r for r in rows if r["fits"] and r["entry"].modality == "text" and r["entry"].recommend]
     pick = None
     for wanted in ("good", "tight"):
         small = [r for r in text if r["entry"].size_class == "small" and r["status"] == wanted]

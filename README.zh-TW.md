@@ -203,6 +203,7 @@ Starting colibri
 | **Qwen-Image-2.1**：文字生成圖片，非商業授權 | `qwen-image-2.1` | 33 GB | 12 / 18 GB | Vulkan | 一張 768x512 的圖片 2 分 40 秒（8 個 Zen 4 核心，CPU） |
 | **Z-Image-Turbo**：文字生成圖片，Apache-2.0 授權，較輕量的圖片模型 | `z-image-turbo` | 33 GB | 10 / 14 GB | Vulkan | 一張 768x768 的圖片，在 RTX 5090 上去雜訊 13 秒（每步 1.4 秒），在 CPU（24 核心 i9）上 171 秒 |
 | **FLUX.2 klein 9B**：文字生成圖片，非商業授權（4B 為 Apache-2.0） | `flux2-klein-9b` | 35 GB | 16 / 24 GB | Vulkan | 在 RTX 5090 上一張 1024x1024 的圖片 28 秒（4 步），CPU 上 512x512 需 99 秒（24 核 i9） |
+| **JoyCaption Beta One**：描述圖片（說明文字、Stable Diffusion 提示詞、標籤）並就圖片對話，無審查，Llama 3.1 社群授權 | `joycaption-beta-one` | 17 GB | 12 / 16 GB | Vulkan | 在 RTX 5090 上讀完一張圖片和 787 個 token 的提示需 5.6 秒，之後每秒 21 個 token；CPU 上每秒 2.6 個 token |
 | **ACE-Step 1.5**：文字生成音樂，MIT 授權 | `ace-step-1.5` | 6.4 GB | 9 / 12 GB | CPU | 10 秒音樂 16 秒（24 核心 i9，CPU） |
 | **Qwen3-Embedding-0.6B**：文字轉成搜尋用向量，Apache-2.0 授權（另有 4B 與 8B） | `qwen3-embedding-0.6b` | 1.2 GB | 2 / 4 GB | CPU | 64 段各 24 個 token 的文字用時 2.6 秒（24 核心 i9，CPU） |
 | **Qwen3-Reranker-0.6B**：依文件回答查詢的程度排序，Apache-2.0 授權（另有 4B 與 8B） | `qwen3-reranker-0.6b` | 1.2 GB | 2 / 4 GB | CPU | 64 篇約 25 個 token 的文件用時 10.6 秒（24 核心 i9，CPU） |
@@ -654,6 +655,7 @@ c/
 ├── qwenimage.c           Qwen-Image-2.1  (make qwenimage)
 ├── zimage.c              Z-Image  (make zimage)
 ├── flux2.c               FLUX.2 klein  (make flux2)
+├── joycaption.c          JoyCaption (SigLIP + Llama 3.1 captioner)  (make joycaption)
 ├── acestep.c             ACE-Step 1.5  (make acestep)
 ├── qwen3embed.c          Qwen3-Embedding and Qwen3-Reranker  (make qwen3embed)
 ├── qwen3asr.c            Qwen3-ASR  (make qwen3asr)

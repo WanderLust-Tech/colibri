@@ -81,6 +81,7 @@ after.
 | Gemma 4 31B | same | 31B dense; 60 layers | the bf16 checkpoint; 31.4 GB after conversion | 29.2 GB resident when it ran (leaves about 5 GB free here) | 262144 | Vulkan | Apache-2.0 | [gemma4.md](gemma4.md) |
 | Gemma 4 E4B | same | 8B with per-layer embeddings, 4B in use; 42 layers | 8.06 GB container | small | 131072 | Vulkan | Apache-2.0 | [gemma4.md](gemma4.md) |
 | Gemma 4 E2B | same | 5B with per-layer embeddings, 2B in use; 35 layers | 4.8 GB container | small | 131072 | Vulkan | Apache-2.0 | [gemma4.md](gemma4.md) |
+| JoyCaption Beta One | `joycaption-beta-one` | 8.5B dense (a SigLIP tower and Llama 3.1 8B); a captioner: a picture and a prompt in, text out | 17 GB, read as it is (no conversion) | 12 / 16 GB | 131072 (default 8192) | Vulkan | Llama 3.1 Community License | [joycaption.md](joycaption.md) |
 
 Speeds from the page of each: Qwen3.6 6.0 tokens/s on a CPU, 9.9 on an integrated GPU, 30.0 with CUDA on an RTX 3070; Qwen3-Coder 8.5 to
 9.6 with every expert in RAM; Gemma 26B-A4B 14 tokens/s on the CPU alone (i9-14900KF, 8 threads), and the figures in section 1 on the card.

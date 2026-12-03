@@ -226,6 +226,7 @@ ukuran yang dicantumkan Hugging Face untuk setiap repository.
 | **Qwen-Image-2.1**: teks ke gambar, lisensi nonkomersial | `qwen-image-2.1` | 33 GB | 12 / 18 GB | Vulkan | satu gambar 768x512 dalam 2 min 40 s (8 core Zen 4, CPU) |
 | **Z-Image-Turbo**: teks ke gambar, lisensi Apache-2.0, model gambar yang lebih ringan | `z-image-turbo` | 33 GB | 10 / 14 GB | Vulkan | satu gambar 768x768, denoising 13 s di RTX 5090 (1,4 s per langkah), 171 s di CPU (i9 24 core) |
 | **FLUX.2 klein 9B**: teks ke gambar, lisensi non-komersial (4B Apache-2.0 juga) | `flux2-klein-9b` | 35 GB | 16 / 24 GB | Vulkan | satu gambar 1024x1024 dalam 28 s di RTX 5090 (4 langkah), 99 s di CPU pada 512x512 (i9 24 inti) |
+| **JoyCaption Beta One**: mendeskripsikan gambar (caption, prompt Stable Diffusion, tag) dan mengobrol tentangnya, tanpa sensor, lisensi komunitas Llama 3.1 | `joycaption-beta-one` | 17 GB | 12 / 16 GB | Vulkan | satu gambar dan prompt 787 token dibaca dalam 5,6 s, lalu 21 token per detik di RTX 5090; 2,6 token per detik di CPU |
 | **ACE-Step 1.5**: teks ke musik, lisensi MIT | `ace-step-1.5` | 6.4 GB | 9 / 12 GB | CPU | 10 detik musik dalam 16 detik (i9 24 core, CPU) |
 | **Qwen3-Embedding-0.6B**: teks ke vektor untuk pencarian, lisensi Apache-2.0 (juga 4B dan 8B) | `qwen3-embedding-0.6b` | 1.2 GB | 2 / 4 GB | CPU | 64 teks masing-masing 24 token dalam 2,6 detik (i9 24 core, CPU) |
 | **Qwen3-Reranker-0.6B**: mengurutkan dokumen menurut seberapa baik ia menjawab sebuah kueri, lisensi Apache-2.0 (juga 4B dan 8B) | `qwen3-reranker-0.6b` | 1.2 GB | 2 / 4 GB | CPU | 64 dokumen masing-masing sekitar 25 token dalam 10,6 detik (i9 24 core, CPU) |
@@ -733,6 +734,7 @@ c/
 ├── qwenimage.c           Qwen-Image-2.1  (make qwenimage)
 ├── zimage.c              Z-Image  (make zimage)
 ├── flux2.c               FLUX.2 klein  (make flux2)
+├── joycaption.c          JoyCaption (SigLIP + Llama 3.1 captioner)  (make joycaption)
 ├── acestep.c             ACE-Step 1.5  (make acestep)
 ├── qwen3embed.c          Qwen3-Embedding and Qwen3-Reranker  (make qwen3embed)
 ├── qwen3asr.c            Qwen3-ASR  (make qwen3asr)

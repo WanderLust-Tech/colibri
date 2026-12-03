@@ -1,0 +1,139 @@
+# JoyCaption on colibri
+
+`c/joycaption.c` runs [JoyCaption Beta One](https://huggingface.co/fancyfeast/llama-joycaption-beta-one-hf-llava) (fancyfeast,
+[the project](https://github.com/fpgaminer/joycaption)) as plain C, from the Hugging Face checkpoint as it is: a picture in,
+text out. It is an open, uncensored captioning model, trained to describe pictures for people who train image models:
+long descriptions, short ones, Stable Diffusion and MidJourney prompts, Danbooru tag lists. It is a chat model with picture
+input, so everything that talks to a colibri chat model (the dashboard, `coli chat`, the VS Code extension, any OpenAI client)
+can use it, and a caption can be sent on to Z-Image or Qwen-Image as a prompt.
+
+| | |
+|---|---|
+| model | LLaVA: a SigLIP2 so400m tower, a two-layer GELU projector, Llama 3.1 8B Instruct fine-tuned |
+| size | 8.48B parameters, bf16, 17 GB on disk (4 safetensors files); 8.6 GB resident as int8 |
+| licence | Llama 3.1 Community License (attribution and the acceptable-use policy apply); not gated on Hugging Face |
+| picture | any size, squashed to 384 x 384 (no crop, no padding); 27 x 27 = 729 tokens |
+| context | 131072 in the checkpoint; the engine's default is 8192 (`CTX`) |
+| speed (RTX 5090) | a picture and a 787-token prompt read in 5.6 s the first time (the weights go to the card), then 21 tokens a second |
+| speed (CPU, 8 performance cores) | 15 s for the same prompt, 2.6 tokens a second |
+
+## Using it
+
+```
+coli model install joycaption-beta-one        # 17 GB from Hugging Face, no conversion
+coli router --model ~/colibri-models          # or coli serve / coli chat on the folder
+```
+
+In the dashboard pick `joycaption-beta-one-colibri`, attach a picture and write what you want. Through the API it is an
+ordinary chat request with an `image_url` part:
+
+```
+curl localhost:8000/v1/chat/completions -H "Authorization: Bearer $KEY" -d '{
+  "model": "joycaption-beta-one-colibri", "temperature": 0.6, "top_p": 0.9, "max_tokens": 512,
+  "messages": [{"role": "user", "content": [
+    {"type": "text", "text": "Write a long descriptive caption for this image in a formal tone."},
+    {"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}]}]}'
+```
+
+The model's own defaults are temperature 0.6 and top_p 0.9 (the engine uses what the request says; the dashboard's are its own).
+The gateway needs Pillow for the picture (`pip install pillow`).
+
+### What to ask (the prompts the model was trained on)
+
+The mode is the wording of the prompt. `{word_count}` and `{length}` are optional (`short`, `medium-length`, `long`, ...).
+
+| mode | prompt |
+|---|---|
+| descriptive | `Write a long detailed description for this image.` / `Write a descriptive caption for this image in a casual tone.` / `... in {word_count} words or less.` |
+| straightforward | `Write a straightforward caption for this image. Begin with the main subject and medium. Mention pivotal elements—people, objects, scenery—using confident, definite language. Focus on concrete details like color, shape, texture, and spatial relationships. Show how elements interact. Omit mood and speculative wording. If text is present, quote it exactly. Note any watermarks, signatures, or compression artifacts. Never mention what's absent, resolution, or unobservable details. Vary your sentence structure and keep the description concise, without starting with “This image is…” or similar phrasing.` |
+| Stable Diffusion prompt | `Output a stable diffusion prompt that is indistinguishable from a real stable diffusion prompt.` |
+| MidJourney prompt | `Write a MidJourney prompt for this image.` |
+| Danbooru tags | `Generate only comma-separated Danbooru tags (lowercase_underscores). Strict order: artist:, copyright:, character:, meta:, then general tags. Include counts (1girl), appearance, clothing, accessories, pose, expression, actions, background. Use precise Danbooru syntax. No extra text.` |
+
+The descriptive and straightforward modes are the stable ones; the others glitch now and then (the project says so). The full list is
+in the [JoyCaption README](https://github.com/fpgaminer/joycaption#how-to-prompt-joycaption).
+
+### What the gateway does with a request
+
+- The chat template is the release's own (`llava_chat.py`): Llama 3 turns under a system turn with a fixed date; the picture's
+  markers and its 729 tokens go at the start of the first user message, wherever the picture is among the parts. A request
+  with no system message gets an empty one, as the release's template does.
+- **One picture per conversation, in the first user message.** A second picture, or one in a later turn, is refused with a 400.
+- A request **with no picture** is a plain Llama 3 conversation: the template inserts the picture's markers whatever the
+  request, because the model only ever saw captioning, but markers that promise a picture that is not there are a worse prompt
+  than none. The model can chat this way; it is a captioner first.
+- No tools, no JSON mode, no thinking: a request with `tools` is refused (400, `unsupported_parameter`).
+- A picture is prepared by `tools/llava_image.py`: converted to RGB (through RGBA, composited onto white, as the processor does),
+  squashed to 384 x 384 with Pillow's Lanczos, sent to the engine as 442,368 bytes. The engine does the last step, `(x/255 - 0.5)/0.5`.
+
+## How it is built
+
+The checkpoint is read where it lies (sharded safetensors, no conversion step) and the layouts of both generations of
+`transformers` exports are accepted (`language_model.model.` / `model.language_model.`, `vision_tower.vision_model.` /
+`vision_tower.`).
+
+- **Vision tower**: the 14 x 14 patch convolution as a matrix over the patches (the picture's last 6 of 384 pixels are dropped:
+  `384 = 27 x 14 + 6`, the convolution has no padding), learned positions, 26 of the 27 pre-norm layers (the model reads
+  `hidden_states[-2]`, so the last layer, the final norm and the pooling head are never used) of full attention (16 heads of 72) and a
+  GELU(tanh) MLP, every linear biased. f32 weights on the CPU: 0.4 B parameters, and the picture's features want the precision.
+- **Projector**: Linear, exact GELU, Linear, to 4096.
+- **Language model**: Llama 3.1: 32 layers, 32 heads over 8 KV heads of 128, SwiGLU 14336, RMSNorm 1e-5, RoPE (rotate-half form) with the
+  `llama3` frequency scaling (factor 8, low 1, high 4, original 8192, theta 500000), an untied head over 128256 tokens. Int8 rows with
+  one scale each (`JC_BITS=16` keeps bf16, `32` f32); the matrices run on the card through the per-matrix Vulkan path when
+  `COLI_VULKAN=1`. The keys and values are f32.
+- **Serving** (`docs/serve_protocol.md`): the mux protocol of the other chat engines. `CAPS vision=1 img_tokens=729 ctx=N`; an
+  `IMAGE <id> 442368 27 27` frame of RGB bytes before the `SUBMIT`; the prompt's picture-token run must be exactly the tokens a
+  picture makes. Every prompt row is keyed (token id, or for the picture's rows a hash of its pixels), so a conversation that
+  continues keeps its KV state, a picture is kept whole or not at all, and the same words after another picture read only what
+  follows the divergence. Prompt chunks of 256; a picture goes through the tower once, as its own turn of the loop.
+- **Tokenizer**: `tok.h`'s byte-level BPE with Llama 3's split pattern, as the other engines use it.
+
+Settings (environment of the engine): `JC_BITS=8|16|32`, `CTX` (context, default 8192), `KV_SLOTS` (conversations), `JC_TOP_K`,
+`JC_PROF=1` (where the time goes), `COLI_KV_PREFIX=0` (no reuse), `SEED`. By hand: `joycaption --model DIR --pic IMG.rgb --prompt "..."`
+(`IMG.rgb` is 384 x 384 x 3 raw bytes), and `joycaption --model DIR --ref REFDIR` for the oracle.
+
+## Held to transformers
+
+`tools/make_llava_tiny.py` writes a random LLaVA at toy widths in the release's layout (a 4-layer SigLIP of 32 wide, 60 x 60 pictures
+in 14 x 14 patches: 16 tokens and a remainder the convolution drops, the projector, a 3-layer Llama with GQA 4/2, head_dim 16 and the
+llama3 rope scaling at a scale where all three regimes of the frequency ramp occur, an untied head, a toy tokenizer with Llama 3's
+specials and BOS post-processor, bf16 shards with an index) and the float32 reference from `transformers` 5, computed from what is on
+disk. `joycaption --model DIR --ref DIR/ref` compares every stage:
+
+| stage | result (bf16 or f32 weights) |
+|---|---|
+| tokenizer, 14 strings | identical ids |
+| tower: embeddings, layer 0, `hidden_states[-2]` | rel 4e-7 to 6e-7 |
+| projector | rel 6e-7 |
+| prefill logits, every position, picture rows from our projector | rel 6e-7 |
+| the same prompt in chunks (the serve loop's way) | rel 4e-7 |
+| 10 decode steps on the KV cache | rel 1e-6, greedy tokens identical |
+| a prompt with no picture, with layer 0's attention and MLP on the way | rel 4e-7 |
+| int8 weights | logits rel 1.4e-2 (the quantization) |
+
+It is the CI job `joycaption-tiny-check`, with 8 serve tests (`tests/test_joycaption_engine_serve.py`: the handshake, a stable greedy
+reply, a picture that changes the reply and another that changes it again, KV reuse and what a different picture keeps, refusals that
+leave the engine ready, two conversations, a prompt that does not fit, EOF), the gateway tests (`tests/test_joycaption_gateway.py`)
+and 40 mutations of the engine (a wrong rope sign, adjacent pairs, theta, each branch of the frequency ramp, the scale, causality, the
+KV head map, eps, a dropped weight, the gate and up halves swapped, a skipped residual or norm, picture rows not substituted, the
+tower's eps, GELU variant, feature layer, patch order, positions, head count, normalisation, projector biases and activation, the
+dropped first token), all caught by the oracle but one, which is not a bug: moving every position by one changes nothing, because RoPE is relative.
+
+On the real model (2026-12-04): the tokenizer gives HF's ids for 82 strings (unicode, digits, newlines, the specials);
+the preprocessor's pixels equal `SiglipImageProcessor`'s exactly (max difference 0) on nine pictures (RGB, RGBA, palette,
+grey, odd sizes); the template equals the release's byte for byte; and the engine (int8, CPU) and `transformers` (bf16) write the
+same caption of a picture, word for word, over 40 greedy tokens: *"Photograph of a serene coastal scene at sunset. A red lighthouse
+with a white top stands on a rocky cliff to the right, next to a small white building with a red roof. The cliff"*.
+
+Through a scratch router (`coli router --gpu auto`) with the real model: the first chat request with a picture took 36.5 s (the engine's start, a
+779-token prompt and 111 tokens), and a second instruction about the same picture, asking for Danbooru tags, 4.3 s with 761 of its 800 prompt
+tokens reused (`usage.prompt_tokens_details.cached_tokens`): the picture's rows were kept.
+
+## Not done
+
+- No Vulkan chain (the whole step in one submission, as for Gemma 4): the matrices go to the card one by one, 21 tokens a second
+  against the 60 to 100 a chain would give an 8B model.
+- The tower runs on the CPU (1 s a picture): it is the f32 part, and small next to the prompt.
+- No grammar (JSON mode), no tools, no logprobs, no batching of conversations in one decode step (several `KV_SLOTS` take turns).
+- One picture per conversation; the context window is f32 keys and values (2 GB at 8192 tokens).
+- No float32 reference of the 8.5B (it needs 34 GB of RAM): the real model is held to a bf16 `transformers` run and the tiny one to float32.

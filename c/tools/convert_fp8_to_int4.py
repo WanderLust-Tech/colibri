@@ -92,6 +92,10 @@ OTHER_FAMILY_PATHS = {
                        "release as downloaded (bf16 safetensors); see docs/qwen3-asr.md",
     "qwen3_tts":       "Qwen3-TTS is NOT converted: the speech synthesis engine reads the "
                        "release as downloaded (bf16 safetensors); see docs/qwen3-tts.md",
+    "flux2kleinpipeline": "FLUX.2 klein is NOT converted: the image engine reads the "
+                       "diffusers checkpoint as downloaded; see docs/flux2.md",
+    "llava":           "JoyCaption is NOT converted: the engine reads the Hugging Face "
+                       "checkpoint as downloaded (bf16 safetensors); see docs/joycaption.md",
 }
 # A config.json whose model_type is not the registry's key for its family: a
 # GLiNER2 checkpoint says "extractor" for every architecture and encoder, and

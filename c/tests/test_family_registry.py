@@ -1058,6 +1058,9 @@ class FamilyRegistryTest(unittest.TestCase):
             "qwen_image": "hello {world}",
             "zimage": "hello {world}",
             "flux2": "hello {world}",
+            # JoyCaption: Llama 3 turns (the tune prompt has no system turn and no picture)
+            "joycaption": "<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\nhello {world}<|eot_id|>"
+                          "<|start_header_id|>assistant<|end_header_id|>\n\n",
             # The same for a music model: the caption is the prompt, nothing to replay.
             "ace_step": "hello {world}",
             "qwen3_embedding": "hello {world}",

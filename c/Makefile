@@ -1732,6 +1732,15 @@ endif
 flux2$(EXE): flux2.c $(VK_OBJ) $(VK_SPV) .build-config
 	$(CC) $(CFLAGS) flux2.c $(VK_OBJ) -o flux2$(EXE) $(LDFLAGS)
 
+# JoyCaption (docs/joycaption.md): a SigLIP tower, an MLP projector and Llama 3.1, a chat engine with picture input. The mux protocol
+# of the other chat engines, the matrix kernels of the image engines.
+ifneq ($(EXE),)
+.PHONY: joycaption
+joycaption: joycaption$(EXE)
+endif
+joycaption$(EXE): joycaption.c st.h json.h tok.h qi_gemm.h kv_prefix.h kv_image_key.h serve_codec.h serve_budget.h serve_poll.h compat.h omp_tune.h $(VK_OBJ) $(VK_SPV) .build-config
+	$(CC) $(CFLAGS) joycaption.c $(VK_OBJ) -o joycaption$(EXE) $(LDFLAGS)
+
 # ACE-Step 1.5 text-to-music, built stage by stage (acestep.c says where it is). The engine is complete on its own
 # (acestep --model DIR --caption TEXT --out FILE.wav, or --serve); it is not in `install` until the gateway, `coli music`
 # and the registry know it.
@@ -3972,7 +3981,7 @@ check:
 	$(MAKE) portable
 	$(MAKE) test
 
-install: colibri$(EXE) glm53$(EXE) inkling$(EXE) kimi_k3$(EXE) olmoe$(EXE) qwen36$(EXE) qwen38$(EXE) deepseek_v41$(EXE) mimo$(EXE) gemma4$(EXE) acestep_audio_tool$(EXE) qwenimage$(EXE) zimage$(EXE) flux2$(EXE) acestep$(EXE) qwen3embed$(EXE) qwen3asr$(EXE) qwen3tts$(EXE) laya$(EXE) gliner_decide$(EXE) \
+install: colibri$(EXE) glm53$(EXE) inkling$(EXE) kimi_k3$(EXE) olmoe$(EXE) qwen36$(EXE) qwen38$(EXE) deepseek_v41$(EXE) mimo$(EXE) gemma4$(EXE) acestep_audio_tool$(EXE) qwenimage$(EXE) zimage$(EXE) flux2$(EXE) joycaption$(EXE) acestep$(EXE) qwen3embed$(EXE) qwen3asr$(EXE) qwen3tts$(EXE) laya$(EXE) gliner_decide$(EXE) \
 	$(if $(filter 1,$(COLI_V4_SUPPORTED)),deepseek-v4,)
 	$(INSTALL) -d $(DESTDIR)$(BINDIR)
 	$(INSTALL) -d $(DESTDIR)$(LIBEXECDIR)
@@ -3988,6 +3997,7 @@ install: colibri$(EXE) glm53$(EXE) inkling$(EXE) kimi_k3$(EXE) olmoe$(EXE) qwen3
 	$(INSTALL) -m 755 qwenimage$(EXE) $(DESTDIR)$(LIBEXECDIR)/qwenimage$(EXE)
 	$(INSTALL) -m 755 zimage$(EXE) $(DESTDIR)$(LIBEXECDIR)/zimage$(EXE)
 	$(INSTALL) -m 755 flux2$(EXE) $(DESTDIR)$(LIBEXECDIR)/flux2$(EXE)
+	$(INSTALL) -m 755 joycaption$(EXE) $(DESTDIR)$(LIBEXECDIR)/joycaption$(EXE)
 	$(INSTALL) -m 755 acestep$(EXE) $(DESTDIR)$(LIBEXECDIR)/acestep$(EXE)
 	$(INSTALL) -m 755 qwen3embed$(EXE) $(DESTDIR)$(LIBEXECDIR)/qwen3embed$(EXE)
 	$(INSTALL) -m 755 qwen3asr$(EXE) $(DESTDIR)$(LIBEXECDIR)/qwen3asr$(EXE)
@@ -4003,8 +4013,8 @@ install: colibri$(EXE) glm53$(EXE) inkling$(EXE) kimi_k3$(EXE) olmoe$(EXE) qwen3
 	fi
 	$(INSTALL) -m 644 family_registry.py resource_plan.py doctor.py autotune.py \
 		openai_server.py model_switch.py router.py launch.py cluster.py v4_dsml.py v41_dsml.py version.py \
-		image_engine.py music_engine.py embedding_engine.py asr_engine.py speech_engine.py gemma4_chat.py term_image.py setup_flow.py setup_hw.py setup_catalog.py \
-		setup_download.py mcp_server.py mcp_registry.py mcp_client.py mcp_agent.py mcp_cli.py presets.py request_log.py service.py tray.py gpu.py model_settings.py \
+		image_engine.py music_engine.py embedding_engine.py asr_engine.py speech_engine.py gemma4_chat.py llava_chat.py term_image.py setup_flow.py setup_hw.py setup_catalog.py \
+		setup_download.py mcp_server.py mcp_registry.py mcp_client.py mcp_agent.py mcp_cli.py responses_shim.py tools_loop.py tools_policy.py builtin_tools.py web_fetch.py presets.py request_log.py service.py tray.py gpu.py model_settings.py \
 		client_tags.py features.py jobs.py library.py log_tail.py media_meta.py model_info.py model_installer.py model_cli.py retrieval_cli.py speech_cli.py settings_index.py web_headers.py voices.py voice_loop.py talk_cli.py align_engine.py subtitles.py \
 		$(DESTDIR)$(LIBEXECDIR)/
 	$(INSTALL) -m 644 tools/*.py $(DESTDIR)$(LIBEXECDIR)/tools/

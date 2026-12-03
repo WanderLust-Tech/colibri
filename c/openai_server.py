@@ -33,6 +33,7 @@ import voices                       # saved voices for the cloning (Base) speech
 import media_meta                   # the settings written inside a finished picture or song
 import library                     # the kept pictures and songs, listed and served
 import gemma4_chat                  # Gemma 4's chat template, tool-call syntax and thinking channel
+import llava_chat                   # JoyCaption's chat template (Llama 3 turns, the picture's markers)
 import features                     # what /health tells a client this server can do
 import request_log                  # COLI_REQUEST_LOG: one JSON line per request
 import web_headers                  # nosniff and the dashboard's content policy; a second check on cross-site requests
@@ -1848,6 +1849,20 @@ def render_chat_gemma4(messages, enable_thinking=False, reasoning_effort=None, t
     return prompt
 
 
+def render_chat_joycaption(messages, enable_thinking=False, reasoning_effort=None, tools=None,
+                           tool_choice=None, add_generation_prompt=True):
+    """JoyCaption's chat template (llava_chat.render; tests/test_llava_chat.py holds it to the release's own template): Llama 3
+    turns under a system turn with a fixed date, and the picture's markers at the start of the first user message, as many
+    picture tokens as the engine says a picture makes (expand_joycaption_images put the count on the picture part). It writes
+    no tool calls and has no thinking mode: a request with tools is refused by name."""
+    if tools and tool_choice != "none":
+        raise APIError(400, "this model captions pictures and does not call tools.", "tools", "unsupported_parameter")
+    try:
+        return llava_chat.render(messages, add_generation_prompt)
+    except llava_chat.ChatError as error:
+        raise APIError(400, str(error), error.param, error.code) from error
+
+
 def render_chat_olmoe(messages, enable_thinking=False, reasoning_effort=None, tools=None,
                       tool_choice=None, add_generation_prompt=True):
     """OLMoE-Instruct's native chat_template (tokenizer_config.json): one
@@ -3138,6 +3153,40 @@ def expand_gemma4_images(messages, model_dir, token_limit=None, audio_limit=None
     return rewritten, pictures
 
 
+def expand_joycaption_images(messages, model_dir, token_limit=None):
+    """Run the picture of a conversation through JoyCaption's image processor (tools/llava_image.py: RGB, squashed to 384 x 384).
+
+    Returns (messages, pictures): the messages with the picture part replaced by one that carries what the renderer needs
+    (`_soft_tokens`, the placeholders a picture makes: the engine's own count, `token_limit`, when it said it) and not the
+    pixels, and the list of (RGB bytes, grid_h, grid_w), which the engine takes as an IMAGE frame."""
+    pictures, rewritten = [], []
+    for message in messages:
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, list):
+            rewritten.append(message)
+            continue
+        parts = []
+        for part in content:
+            kind = part.get("type") if isinstance(part, dict) else None
+            if kind in ("image_url", "input_image"):
+                data = _image_bytes_from_url(_image_part_url(part, kind))
+                try:
+                    import sys as _sys
+                    from pathlib import Path as _Path
+                    _sys.path.insert(0, str(_Path(__file__).resolve().parent / "tools"))
+                    import llava_image
+                    rgb, grid_h, grid_w = llava_image.preprocess(data)
+                except ValueError as problem:
+                    raise APIError(400, str(problem), "messages", "invalid_image")
+                parts.append({"type": "image_url", "_soft_tokens": token_limit or grid_h * grid_w,
+                              "_image_index": len(pictures)})
+                pictures.append((rgb, grid_h, grid_w))
+            else:
+                parts.append(part)
+        rewritten.append({**message, "content": parts})
+    return rewritten, pictures
+
+
 def _preprocess_gemma4_image(data, token_limit, patch, pool):
     try:
         import sys as _sys
@@ -3782,6 +3831,9 @@ def render_chat_for_arch(messages, enable_thinking=False, reasoning_effort=None,
     if ARCH == "gemma4":
         return render_chat_gemma4(messages, enable_thinking, reasoning_effort, tools,
                                   tool_choice, add_generation_prompt, preserve_thinking)
+    if ARCH == "joycaption":
+        return render_chat_joycaption(messages, enable_thinking, reasoning_effort, tools,
+                                      tool_choice, add_generation_prompt)
     if chat_flavor() == "qwen38":
         return render_chat_qwen38(messages, enable_thinking, reasoning_effort, tools,
                                   tool_choice, add_generation_prompt)
@@ -9669,6 +9721,13 @@ class APIHandler(BaseHTTPRequestHandler):
                                      else "Q36_MAX_IMAGE_TOKENS")
             messages, images = expand_qwen38_images(messages, model_dir,
                                                     int(ceiling) if ceiling else None)
+        elif ARCH == "joycaption":
+            # One picture, in the first user message; the engine says how many placeholders it makes (CAPS img_tokens).
+            try:
+                limit = int(getattr(self.server.engine, "caps", {}).get("img_tokens") or 0) or None
+            except (TypeError, ValueError):
+                limit = None
+            messages, images = expand_joycaption_images(messages, model_dir, limit)
         elif ARCH == "gemma4":
             # Any number of pictures (up to the engine's own limit), each sent as an IMAGE frame in order.
             try:

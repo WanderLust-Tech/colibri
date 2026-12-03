@@ -9,7 +9,7 @@ from family_registry import FAMILIES
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = ROOT / "tests" / "segment_conformance_manifest.json"
 FIXTURE_SOURCE = ROOT / "tests" / "segment_conformance_fixtures.c"
-SEGMENT_EXEMPT = {"gemma4"}
+SEGMENT_EXEMPT = {"gemma4", "joycaption"}      # standalone serving loops with no layer-segment adapter
 
 
 class SegmentConformanceManifestTest(unittest.TestCase):
