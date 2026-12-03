@@ -1,8 +1,8 @@
 # FLUX.2 klein (working notes, in progress)
 
-Status: **2026-12-03: text to picture works on the CPU** (`c/flux2.c`, F0 to F4a below), 4B and 9B, held to diffusers
-stage by stage. Not built yet: the card, `--serve` and the gateway, the router and installer, editing with reference
-pictures. This file is the spec the port is built and tested against; it is
+Status: **2026-12-03: text to picture works, on the CPU and on the Vulkan card** (`c/flux2.c`, F0 to F4 below), 4B and 9B,
+held to diffusers stage by stage. Not built yet: `--serve` and the gateway, the router and installer, editing with
+reference pictures. This file is the spec the port is built and tested against; it is
 read from the diffusers 0.43 source (`pipeline_flux2_klein.py`, `transformer_flux2.py`) and the model folders'
 `config.json` files, not from memory. Target: `black-forest-labs/FLUX.2-klein-9B` (FLUX Non-Commercial licence,
 gated: a Hugging Face token that has accepted the licence). The same code must also run `FLUX.2-klein-4B`
@@ -102,3 +102,31 @@ checks run in CI-sized time with 40 mutations of the engine all caught except th
 activations can show). The 9B text encoder was compared with a bfloat16 torch run only (a float32 copy needs 32 GB of
 RAM): 4e-3 on the real rows, 4e-2 on the padding rows, which is the bf16 reference's own noise (the 4B shows 9e-7 on
 both against float32).
+
+## On the card (2026-12-03, RTX 5090, COLI_VULKAN=1, int8 weights, 1024x1024, 4 steps, warm)
+
+The whole transformer step is one chain on the device (`flux2_chain.h`; the text encoder's matrices go to the card one by
+one, and the VAE decoder runs on it too (`flux2_vae_vk.h`, with a new GroupNorm op, `shaders/chain_gn.comp`). Build the
+engine with `make flux2 VK=1`; run with `COLI_VULKAN=1`. The text encoder can stay loaded between pictures
+(`COLI_IMG_TE=resident`, or `--repeat N`, which keeps it).
+
+| | klein 4B | klein 9B |
+|---|---|---|
+| prompt through the encoder | 1.3 s | 1.4 s |
+| 4 denoising steps | 13.6 s | 24 s |
+| with `FLUX2_ATTN=coop` | 9.6 s | about 15 s |
+| VAE decode | 2.1 s | 2.1 s |
+| first picture of a process (loads everything) | about 30 s | about 56 s |
+| on the CPU for comparison (512x512) | 49 s | 99 s |
+
+The attention is 80% of the device time at 1024x1024 (4608 tokens): 116 ms a block on the 4B with the f32 kernel, 75 ms with
+`FLUX2_ATTN=coop` (the matrix units, f16 inputs: the picture is 60 dB from the f32 one, visually the same). Both are a few
+TFLOP/s on a card whose matrix units can do ten times that, so a flash-attention kernel written for this shape is the next
+speed-up (the shared `chain_attn_full.comp` is generic). The GEMMs run at about 70 TFLOP/s. `coop` is opt-in because on an
+integrated GPU the f32 kernel was faster for Qwen-Image; `COLI_VK_CHAIN_PROF=1` prints where the device time goes.
+
+On the real 4B (float32 diffusers reference, bf16 weights as stored): the four loop steps agree to 7.5e-6 and the VAE
+decode to 6e-7 with the chain and the device VAE; the tiny fixture agrees to the CPU's rounding. The VAE decode of 1024x1024
+went from 11.9 s to 2.4 s. 45 mutations of the device code and its glue are caught by the oracle on the card
+(`mut_flux2_vk.py`-style: a wrong modulation offset, a swapped gate and up half, a missing bias, a wrong GroupNorm group, ...);
+the two it cannot see are an epsilon of 1e-6 left out of a normalisation.

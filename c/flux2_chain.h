@@ -198,11 +198,13 @@ static int fc_attn(const Dit *d, int N, size_t KO, size_t VO) {
     long long b = vkc_attn_slice_budget(), per = (long long)N * H * hd;
     int rr = b > 0 ? (int)(b / per / 16 * 16) : N;
     if (rr < 16) rr = 16;
-    int ok = 1;
+    /* FLUX2_ATTN=coop: the attention on the matrix units (f16 inputs, the f32 path's result to about 1e-3) */
+    const char *ae = getenv("FLUX2_ATTN");
+    int coop = ae && !strcmp(ae, "coop") && vkc_attn_full_coop_ready(hd), ok = 1;
     for (int r0 = 0; ok && r0 < N; r0 += rr) {
         int n = N - r0 < rr ? N - r0 : rr;
         VkcAttnFull f = {n, N, H, hd, r0 * D, D, (int)KO, (int)VO, D, r0 * D, D, 1.f / sqrtf((float)hd)};
-        ok = vkc_attn_full(g_fc.qkv, g_fc.a, &f);
+        ok = coop ? vkc_attn_full_coop(g_fc.qkv, g_fc.a, &f) : vkc_attn_full(g_fc.qkv, g_fc.a, &f);
         ok = ok && (r0 + rr >= N || (vkc_submit(0) && vkc_begin()));
     }
     return ok;
@@ -340,4 +342,5 @@ static void fc_report(void) {
     fprintf(stderr, "[VK] flux2 chain: %llu steps, %llu frames (%llu ops, %llu matmuls, %llu tiled GEMM), "
                     "%.1f ms waiting for the device, %.1f MiB on the device\n",
             g_fc.steps, st.frames, st.ops, st.matmuls, st.gemms, st.wait_ms, st.dev_bytes / 1048576.0);
+    vkc_prof_print();   /* COLI_VK_CHAIN_PROF=1 or 2: where the device time goes */
 }

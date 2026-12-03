@@ -1516,6 +1516,7 @@ static int check_size(int w, int h, int steps, char *msg, size_t n){
 
 /* Text to picture: the prompt through the encoder (then freed, so the transformer has the memory), noise from the
  * seed, the loop, the decode. rgba[width x height x 4]; tm = encode, denoise, decode seconds. */
+static int g_te_resident;   /* COLI_IMG_TE=resident: the text encoder stays loaded (and on the card) between prompts */
 static int flux2_generate(Te *te, Dit *dit, Vae *vae, const char *model, const char *prompt, int width, int height,
                           int steps, uint64_t seed, uint8_t *rgba, double tm[3], char *msg, size_t msgn){
     if (check_size(width, height, steps, msg, msgn)) return 1;
@@ -1524,7 +1525,7 @@ static int flux2_generate(Te *te, Dit *dit, Vae *vae, const char *model, const c
     te_load(te, model);
     float *emb = te_forward(te, ids, n_real);
     free(ids);
-    te_unload(te);
+    if (!g_te_resident) te_unload(te);
     tm[0] = now_s() - t0;
 
     t0 = now_s();
@@ -1579,7 +1580,7 @@ int main(int argc, char **argv){
     coli_serve_binary_mode();
     const char *model = NULL, *ref = NULL, *prompt = NULL, *out = NULL;
     int width = 1024, height = 1024, steps = 4;
-    uint64_t seed = 42; int seed_set = 0;
+    uint64_t seed = 42; int seed_set = 0, repeat = 1;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
         if (!strcmp(a, "--model") && v) { model = v; i++; }
@@ -1590,6 +1591,7 @@ int main(int argc, char **argv){
         else if (!strcmp(a, "--height") && v) { height = atoi(v); i++; }
         else if (!strcmp(a, "--steps") && v) { steps = atoi(v); i++; }
         else if (!strcmp(a, "--seed") && v) { seed = strtoull(v, NULL, 10); seed_set = 1; i++; }
+        else if (!strcmp(a, "--repeat") && v) { repeat = atoi(v); i++; }
         else if (!strcmp(a, "--threads") && v) {
 #ifdef _OPENMP
             omp_set_num_threads(atoi(v));
@@ -1616,12 +1618,16 @@ int main(int argc, char **argv){
     if (check_size(width, height, steps, msg, sizeof msg)) { fprintf(stderr, "%s\n", msg); return 2; }
     uint8_t *rgba = xmalloc((size_t)width * height * 4);
     double tm[3];
-    if (flux2_generate(&te, &dit, &vae, model, prompt, width, height, steps, seed, rgba, tm, msg, sizeof msg)) {
-        fprintf(stderr, "[flux2] %s\n", msg); return 1;
+    const char *te_env = getenv("COLI_IMG_TE");
+    g_te_resident = repeat > 1 || (te_env && !strcmp(te_env, "resident"));
+    for (int r = 0; r < repeat; r++) {     /* --repeat N: the same picture again, to time a warm engine */
+        if (flux2_generate(&te, &dit, &vae, model, prompt, width, height, steps, seed + (uint64_t)r, rgba, tm, msg, sizeof msg)) {
+            fprintf(stderr, "[flux2] %s\n", msg); return 1;
+        }
+        if (write_png(out, rgba, width, height)) { fprintf(stderr, "[flux2] cannot write %s\n", out); return 1; }
+        fprintf(stderr, "[flux2] %s  %dx%d  %d steps  seed %llu  encode %.1f s  denoise %.1f s  decode %.1f s\n",
+                out, width, height, steps, (unsigned long long)(seed + (uint64_t)r), tm[0], tm[1], tm[2]);
     }
-    if (write_png(out, rgba, width, height)) { fprintf(stderr, "[flux2] cannot write %s\n", out); return 1; }
-    fprintf(stderr, "[flux2] %s  %dx%d  %d steps  seed %llu  encode %.1f s  denoise %.1f s  decode %.1f s\n",
-            out, width, height, steps, (unsigned long long)seed, tm[0], tm[1], tm[2]);
     flux2_vk_report();
     return 0;
 }
