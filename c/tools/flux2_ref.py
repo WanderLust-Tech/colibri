@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A reference run of FLUX.2 klein through diffusers on the CPU, saving what the C engine (flux2.c) must reproduce.
 
-    python tools/flux2_ref.py MODEL_DIR OUT_DIR [SIZE|WxH] [STEPS] [PROMPT] [--refs=N] [--bf16-loop] [--no-fp32-dit]
+    python tools/flux2_ref.py MODEL_DIR OUT_DIR [SIZE|WxH] [STEPS] [PROMPT] [--refs=N] [--bf16-loop] [--no-fp32-dit] [--text-only] [--te-bf16]
 
 Needs torch (CPU is enough), diffusers >= 0.43 with Flux2KleinPipeline, transformers, safetensors, numpy and Pillow,
 and the checkpoint (black-forest-labs/FLUX.2-klein-9B or -4B, or the tiny one from tools/make_flux2_tiny.py).
@@ -38,6 +38,8 @@ PROMPT = args[4] if len(args) > 4 else "A small red lighthouse on a rocky cliff 
 NREFS = next((int(f.split("=")[1]) for f in FLAGS if f.startswith("--refs=")), 0)
 BF16_LOOP = "--bf16-loop" in FLAGS
 SKIP_FP32 = "--no-fp32-dit" in FLAGS
+TE_BF16 = "--te-bf16" in FLAGS       # load the text encoder in bfloat16 (the 9B in float32 needs 32 GB of RAM)
+TEXT_ONLY = "--text-only" in FLAGS   # stop after stage 1 (the transformer and the VAE need not exist yet)
 SEED = 42
 os.makedirs(OUT, exist_ok=True)
 
@@ -72,7 +74,7 @@ enc = tok(text, return_tensors="pt", padding="max_length", truncation=True, max_
 keep("ids", enc.input_ids[0].numpy().astype(np.int64))
 keep("mask", enc.attention_mask[0].numpy().astype(np.int64))
 log(f"prompt: {int(enc.attention_mask.sum())} real tokens of {enc.input_ids.shape[1]}, padding side {tok.padding_side}")
-te = Qwen3ForCausalLM.from_pretrained(os.path.join(MODEL, "text_encoder"), dtype=torch.float32)
+te = Qwen3ForCausalLM.from_pretrained(os.path.join(MODEL, "text_encoder"), dtype=torch.bfloat16 if TE_BF16 else torch.float32)
 te.eval()
 with torch.no_grad():
     embeds = Flux2KleinPipeline._get_qwen3_prompt_embeds(te, tok, PROMPT, dtype=torch.float32, device=torch.device("cpu"))
@@ -80,6 +82,10 @@ keep("embeds", embeds[0].numpy())
 log(f"embeds {tuple(embeds.shape)}")
 del te
 gc.collect()
+if TEXT_ONLY:
+    save_file(tensors, os.path.join(OUT, "ref.safetensors"))
+    log(f"saved {OUT}/ref.safetensors (the prompt stage only)")
+    sys.exit(0)
 
 # ---- 2. the denoising loop ----
 loop_dtype = torch.bfloat16 if BF16_LOOP else torch.float32
