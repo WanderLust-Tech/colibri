@@ -838,8 +838,8 @@ static void dit_forward(Dit *d, const float *txt, int Nt, const float *img, int 
 /* Everything is NHWC f32: a pixel's channels are contiguous, so a 3x3 convolution is one matrix product over
  * im2col rows (taps in (ky, kx, channel) order) and its output rows are already NHWC. Convolutions run in bands of
  * rows so that the im2col matrix stays a few hundred MB at any size. */
-typedef struct { int cin, cout, k; float *w, *b; } Conv;
-typedef struct { float *g, *b; } GNorm;
+typedef struct { int cin, cout, k; float *w, *b; void *vk; int bo; } Conv;   /* vk, bo: the device's copy and its bias (flux2_vae_vk.h) */
+typedef struct { float *g, *b; int wo; } GNorm;
 typedef struct { GNorm n1, n2; Conv c1, c2, sc; int has_sc, cin, cout; } VRes;
 typedef struct { GNorm gn; Lin q, k, v, o; } VAttn;
 typedef struct {
@@ -866,11 +866,16 @@ static void conv_load(shards *S, const char *name, int cin, int cout, int k, Con
         for (int ci = 0; ci < cin; ci++)
             for (int ky = 0; ky < k; ky++)
                 for (int kx = 0; kx < k; kx++)
-                    c->w[(int64_t)co * k * k * cin + (ky * k + kx) * cin + ci] = raw[(((int64_t)co * cin + ci) * k + ky) * k + kx];
+                    c->w[(int64_t)co * k * k * cin + (kx * k + ky) * cin + ci] = raw[(((int64_t)co * cin + ci) * k + ky) * k + kx];
     free(raw);
     c->b = vec_load(S, bn, cout);
 }
-static void conv_free(Conv *c){ free(c->w); free(c->b); memset(c, 0, sizeof *c); }
+static void conv_free(Conv *c){
+#ifdef COLI_VULKAN
+    if (c->vk) coli_vk_tensor_free((ColiVkTensor *)c->vk);
+#endif
+    free(c->w); free(c->b); memset(c, 0, sizeof *c);
+}
 static void gnorm_load(shards *S, const char *name, int C, GNorm *g){
     char n[256];
     snprintf(n, sizeof n, "%s.weight", name); g->g = vec_load(S, n, C);
@@ -974,7 +979,7 @@ static void vae_free(Vae *v){
     memset(v, 0, sizeof *v);
 }
 
-/* y[H][W][cout] = conv(x[H][W][cin]), zero padding, k = 3 or 1 */
+/* y[H][W][cout] = conv(x[H][W][cin]), zero padding, k = 3 or 1; the taps in (kx, ky, channel) order, like the weights */
 static void conv_fwd(const Conv *c, const float *x, int H, int W, float *y){
     int K = c->k * c->k * c->cin;
     QiMat m = { QI_F32, c->cout, K, c->w, NULL, 0 };
@@ -989,8 +994,8 @@ static void conv_fwd(const Conv *c, const float *x, int H, int W, float *y){
         for (int p = 0; p < rows * W; p++) {
             int yy = y0 + p / W, xx = p % W;
             float *o = col + (size_t)p * K;
-            for (int ky = 0; ky < 3; ky++)
-                for (int kx = 0; kx < 3; kx++) {
+            for (int kx = 0; kx < 3; kx++)
+                for (int ky = 0; ky < 3; ky++) {
                     int sy = yy + ky - 1, sx = xx + kx - 1;
                     if (sy < 0 || sy >= H || sx < 0 || sx >= W) memset(o, 0, (size_t)c->cin * 4);
                     else memcpy(o, x + ((size_t)sy * W + sx) * c->cin, (size_t)c->cin * 4);
@@ -1054,9 +1059,17 @@ static void vattn_fwd(const Vae *v, const VAttn *a, float *x, int H, int W, floa
     for (int64_t i = 0; i < (int64_t)HW * C; i++) x[i] += t2[i];
 }
 
+#ifdef COLI_VULKAN
+#include "flux2_vae_vk.h"   /* the same decode on the device */
+#endif
+
 /* z[latent_ch][gh][gw] (the decoder's input, NCHW: unpacked, de-normalised and unpatchified) -> image. rgb_f, when not NULL, receives the pixels as [3][H][W] in
  * [-1, 1] before clamping (the reference's `decoded`); rgba, when not NULL, the bytes. H = 8 gh, W = 8 gw. */
 static int vae_decode(const Vae *v, const float *z, int gh, int gw, uint8_t *rgba, float *rgb_f){
+#ifdef COLI_VULKAN
+    if (g_vk_ready && g_fc.planned && g_fc.on > 0 && getenv("FLUX2_VAE_CPU") == NULL &&
+        fvv_decode((Vae *)v, z, gh, gw, rgba, rgb_f) == 0) return 0;
+#endif
     int H = gh, W = gw;
     size_t big = 0;
     { int h = gh, w = gw; for (int b = 0; b < 4; b++) {
@@ -1548,6 +1561,7 @@ static void flux2_vk_report(void){
 #ifdef COLI_VULKAN
     if (g_vk_ready) fprintf(stderr, "[VK] flux2: %llu matmuls on the GPU\n", coli_vk_matmul_calls());
     fc_report();
+    if (g_fvv.decodes) fprintf(stderr, "[VK] flux2 vae: %llu decodes on the device\n", g_fvv.decodes);
 #endif
 }
 

@@ -3641,6 +3641,42 @@ int vkc_codec(VkcBuf *x, VkcBuf *o, VkcBuf *tab, const VkcCodec *p) {
     return record(KCD.pipe, bd, 3, p, sizeof *p, gx, gy, 1);
 }
 
+/* chain_gn.comp (FLUX.2's VAE decoder: GroupNorm of a channel-last map in three dispatches): made on first use */
+static struct { VkShaderModule mod; VkPipeline pipe; int tried; } g_kgn[2];
+#define KGN (g_kgn[g_kd])
+static void kgn_shutdown(void) {
+    if (KGN.pipe) vkDestroyPipeline(KC.dev, KGN.pipe, NULL);
+    if (KGN.mod) vkDestroyShaderModule(KC.dev, KGN.mod, NULL);
+    memset(&KGN, 0, sizeof KGN);
+}
+int vkc_gnorm_ready(void) {
+    if (!vkc_ready()) return 0;
+    if (!KGN.pipe && !KGN.tried) {
+        KGN.tried = 1;
+        if ((KGN.mod = load_module(KC.core.spv_path, "chain_gn.spv"))) KGN.pipe = make_pipe(KGN.mod, NULL);
+    }
+    return KGN.pipe != VK_NULL_HANDLE;
+}
+#define VKC_GN_CHUNK 1024
+size_t vkc_gnorm_stats_floats(int HW, int G) {
+    return (size_t)G * (((size_t)HW + VKC_GN_CHUNK - 1) / VKC_GN_CHUNK) * 3 + (size_t)G * 2;
+}
+int vkc_gnorm(VkcBuf *x, VkcBuf *y, VkcBuf *st, VkcBuf *w, const VkcGn *p) {
+    if (p->HW < 1 || p->G < 1 || p->C < p->G || p->C % p->G || !x || !y || !st || !w || !vkc_gnorm_ready()) return 0;
+    int nchunk = (p->HW + VKC_GN_CHUNK - 1) / VKC_GN_CHUNK;
+    struct { int mode, HW, C, G, chunk, nchunk, x_off, y_off, w_off, act; float eps; } pc =
+        {0, p->HW, p->C, p->G, VKC_GN_CHUNK, nchunk, p->x_off, p->y_off, p->w_off, p->act, p->eps};
+    KC.kind = PK_EW;
+    VkcBind b0[4] = {B(x, 0), B(y, 0), B(st, 1), B(w, 0)};
+    if (!record(KGN.pipe, b0, 4, &pc, sizeof pc, (uint32_t)p->G, (uint32_t)nchunk, 1)) return 0;
+    pc.mode = 1;
+    if (!record(KGN.pipe, b0, 4, &pc, sizeof pc, 1, 1, 1)) return 0;
+    pc.mode = 2;
+    VkcBind b2[4] = {B(x, 0), B(y, 1), B(st, 0), B(w, 0)};
+    uint32_t gx, gy; grid(((uint64_t)p->HW * p->C + 255) / 256, &gx, &gy);
+    return record(KGN.pipe, b2, 4, &pc, sizeof pc, gx, gy, 1);
+}
+
 static VkPipeline ke_pipe(void) {
     if (KE.pipe || KE.tried || !vkc_ready()) return KE.pipe;
     KE.tried = 1;
@@ -3962,6 +3998,7 @@ void vkc_shutdown(void) {
     kf_shutdown();
     kva_shutdown();
     kcd_shutdown();
+    kgn_shutdown();
     for (int i = 0; i < P_NPIPE; i++) {
         if (KC.pipe[i]) vkDestroyPipeline(KC.dev, KC.pipe[i], NULL);
         if (KC.mod[i]) vkDestroyShaderModule(KC.dev, KC.mod[i], NULL);

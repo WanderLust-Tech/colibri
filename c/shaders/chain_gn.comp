@@ -1,0 +1,88 @@
+#version 450
+// GroupNorm of a channel-last map [HW][C] on the chain (vk_chain.c, vkc_gnorm; flux2_vae_vk.h): FLUX.2's VAE decoder.
+// Three dispatches of one shader (push constants: mode, HW, C, G, chunk, nchunk, x_off, y_off, w_off, act, eps).
+//
+// mode 0, partial statistics. One workgroup per (group g, chunk k of `chunk` pixels): the (count, mean, M2) of the chunk's
+//   values x[x_off + px*C + g*cg + j], cg = C / G, j < cg, each thread a running Welford over its share, the threads merged by
+//   Chan's formula. Written to st[(g*nchunk + k)*3 + 0..2].
+// mode 1, one thread per group: the chunks merged the same way into the group's mean and 1 / sqrt(var + eps) (var = M2 / n,
+//   the biased variance GroupNorm uses), written to st[G*nchunk*3 + 2g] and st[G*nchunk*3 + 2g + 1].
+// mode 2, one thread per element: y[y_off + i] = (x[x_off + i] - mean) * rstd * gamma[c] + beta[c] with gamma at w[w_off + c] and
+//   beta at w[w_off + C + c], then SiLU with act 1.
+// The sums are float trees (the CPU's are doubles): the two agree to rounding.
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer XB { float x[]; };
+layout(std430, binding = 1) buffer YB { float y[]; };
+layout(std430, binding = 2) buffer SB { float st[]; };
+layout(std430, binding = 3) readonly buffer WB { float w[]; };
+layout(push_constant) uniform P {
+    int mode, HW, C, G, chunk, nchunk, x_off, y_off, w_off, act;
+    float eps;
+} p;
+
+shared float sn[256], sm[256], sq[256];
+
+void merge(inout float na, inout float ma, inout float qa, float nb, float mb, float qb) {
+    float n = na + nb;
+    if (nb > 0.0) {
+        float d = mb - ma;
+        ma = ma + d * (nb / n);
+        qa = qa + qb + d * d * (na * nb / n);
+        na = n;
+    }
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    int cg = p.C / p.G;
+    if (p.mode == 0) {
+        int g = int(gl_WorkGroupID.x), k = int(gl_WorkGroupID.y);
+        int p0 = k * p.chunk;
+        int np = min(p.chunk, p.HW - p0);
+        int total = np * cg;
+        float n = 0.0, mean = 0.0, m2 = 0.0;
+        for (int i = int(t); i < total; i += 256) {
+            int px = p0 + i / cg, c = g * cg + (i % cg);
+            float v = x[p.x_off + px * p.C + c];
+            n += 1.0;
+            float d = v - mean;
+            mean += d / n;
+            m2 += d * (v - mean);
+        }
+        sn[t] = n; sm[t] = mean; sq[t] = m2;
+        barrier();
+        for (uint s = 128u; s > 0u; s >>= 1) {
+            if (t < s) {
+                float a = sn[t], m = sm[t], q = sq[t];
+                merge(a, m, q, sn[t + s], sm[t + s], sq[t + s]);
+                sn[t] = a; sm[t] = m; sq[t] = q;
+            }
+            barrier();
+        }
+        if (t == 0u) {
+            int o = (g * p.nchunk + k) * 3;
+            st[o] = sn[0]; st[o + 1] = sm[0]; st[o + 2] = sq[0];
+        }
+    } else if (p.mode == 1) {
+        int g = int(t);
+        if (g < p.G) {
+            float n = 0.0, m = 0.0, q = 0.0;
+            for (int k = 0; k < p.nchunk; k++) {
+                int o = (g * p.nchunk + k) * 3;
+                merge(n, m, q, st[o], st[o + 1], st[o + 2]);
+            }
+            int f = p.G * p.nchunk * 3 + 2 * g;
+            st[f] = m;
+            st[f + 1] = 1.0 / sqrt(q / max(n, 1.0) + p.eps);
+        }
+    } else {
+        int i = int(gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 256u);
+        if (i >= p.HW * p.C) return;
+        int c = i % p.C, g = c / cg;
+        int f = p.G * p.nchunk * 3 + 2 * g;
+        float v = (x[p.x_off + i] - st[f]) * st[f + 1] * w[p.w_off + c] + w[p.w_off + p.C + c];
+        if (p.act == 1) v = v / (1.0 + exp(-v));
+        y[p.y_off + i] = v;
+    }
+}

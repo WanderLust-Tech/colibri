@@ -843,6 +843,8 @@ VK_SPV   += shaders/chain_attn_full.spv shaders/chain_attn_coop.spv
 VK_SPV   += shaders/chain_vae.spv
 # Qwen3-TTS's codec vocoder: causal-conv taps, SnakeBeta, the transposed conv's overlap-add (made on first use)
 VK_SPV   += shaders/chain_codec.spv
+# FLUX.2's VAE decoder: GroupNorm of a channel-last map (made on first use; flux2_vae_vk.h)
+VK_SPV   += shaders/chain_gn.spv
 endif
 
 # Optional AMD XDNA2 (Ryzen AI NPU) lane, Windows. Same opt-in shape as VK=1:

@@ -133,6 +133,9 @@ keep("mu", np.array([compute_empirical_mu(image_seq_len=(HEIGHT // 16) * (WIDTH 
 log("loop done")
 
 # ---- 3. one float32 evaluation of the transformer at step 0, with taps ----
+if not NREFS:
+    del pipe   # the real transformer is big: only one copy at a time (the editing run below still needs the pipeline)
+    gc.collect()
 if not SKIP_FP32:
     tr = Flux2Transformer2DModel.from_pretrained(os.path.join(MODEL, "transformer"), torch_dtype=torch.float32)
     tr.eval()

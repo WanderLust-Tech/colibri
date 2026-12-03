@@ -921,6 +921,15 @@ typedef struct { int mode, C, K, dil, T, t0, x_off, o_off, n, a_off, r, cout; } 
 int vkc_codec(VkcBuf *x, VkcBuf *o, VkcBuf *tab, const VkcCodec *p);
 int vkc_codec_ready(void);
 
+/* chain_gn.comp: GroupNorm of a channel-last map x[x_off + px*C + c] (HW pixels, C channels, G groups of C/G) into y at y_off,
+ * by gamma at w[w_off + c] and beta at w[w_off + C + c], then SiLU with act 1; eps inside the square root, the biased variance.
+ * st is scratch of vkc_gnorm_stats_floats(HW, G) floats (it keeps the group statistics until the next call). FLUX.2's VAE
+ * decoder (flux2_vae_vk.h). Made on first use. */
+typedef struct { int HW, C, G, x_off, y_off, w_off, act; float eps; } VkcGn;
+int vkc_gnorm(VkcBuf *x, VkcBuf *y, VkcBuf *st, VkcBuf *w, const VkcGn *p);
+size_t vkc_gnorm_stats_floats(int HW, int G);
+int vkc_gnorm_ready(void);
+
 /* counters, for the engines' [VK] lines */
 typedef struct {
     unsigned long long frames, waits, ops, matmuls, gemms, barriers, bytes_up, bytes_down;
