@@ -1720,6 +1720,15 @@ endif
 zimage$(EXE): zimage.c $(VK_OBJ) $(VK_SPV) .build-config
 	$(CC) $(CFLAGS) zimage.c $(VK_OBJ) -o zimage$(EXE) $(LDFLAGS)
 
+# FLUX.2 [klein] (docs/flux2.md): the same kernels as zimage, built stage by stage (flux2.c says where it is). Not in
+# `install` until the engine makes pictures.
+ifneq ($(EXE),)
+.PHONY: flux2
+flux2: flux2$(EXE)
+endif
+flux2$(EXE): flux2.c $(VK_OBJ) $(VK_SPV) .build-config
+	$(CC) $(CFLAGS) flux2.c $(VK_OBJ) -o flux2$(EXE) $(LDFLAGS)
+
 # ACE-Step 1.5 text-to-music, built stage by stage (acestep.c says where it is). The engine is complete on its own
 # (acestep --model DIR --caption TEXT --out FILE.wav, or --serve); it is not in `install` until the gateway, `coli music`
 # and the registry know it.
