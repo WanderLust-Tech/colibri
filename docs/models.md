@@ -28,6 +28,7 @@ when it loads (card when it fits, otherwise the CPU); the embedding model is the
 | `qwen3-coder-30b-a3b-colibri` | chat (code) | text | 65536 | card when it fits | 1.4 to 1.9 times the CPU, 17 GB of the card |
 | `qwen-image-2.1-colibri` | pictures, editing | text (and up to 4 pictures to edit) | | card when it fits (about 13 GB, 18 GB for an edit) | 768x512 in 6.1 s warm (94 s of denoising on the CPU); an edit 20 s (137 s on the CPU) |
 | `z-image-turbo-colibri` | pictures | text | | card | 13 s of denoising for 768x768 (171 s on the CPU) |
+| `flux2-klein-9b-colibri`, `flux2-klein-4b-colibri` | pictures | text | | card (about 14 GB, 6 GB) | 1024x1024 in 28 s (9B) and 17 s (4B) warm, 4 steps; 99 s and 49 s for 512x512 on the CPU |
 | `ace-step-1.5-colibri` | music | text, a reference clip (WAV, MP3) | | CPU | 10 s of music in about 16 s |
 | `qwen3-embedding-0.6b` | embeddings | text | 8192 a text | CPU (the card was full when it loaded) | 64 texts of 230 tokens: 23.5 s on the CPU, 1.13 s on the card |
 | `qwen3-reranker-0.6b` | reranking | query and documents | 8192 a pair | card | 20 passages in 0.37 s (5.9 s on the CPU) |
@@ -65,7 +66,7 @@ or hide, "JSON mode" is `response_format` held to a grammar token by token ([jso
 | Kimi K3 | yes | yes | no | no | no | no | text only |
 | OLMoE | no | no | no | no | no | no | small, to learn the tools on |
 
-Qwen-Image-2.1, Z-Image-Turbo, ACE-Step, Qwen3-ASR, Qwen3-TTS, the embedding and reranking models and the decision models do not chat; section 4 and
+Qwen-Image-2.1, Z-Image-Turbo, FLUX.2 klein, ACE-Step, Qwen3-ASR, Qwen3-TTS, the embedding and reranking models and the decision models do not chat; section 4 and
 after.
 
 ## 3. Chat models
@@ -125,9 +126,10 @@ allow for all of the big families is 1,048,576 (Qwen3.8: 262144) with a default 
 |---|---|---|---|---|---|---|---|---|
 | Qwen-Image-2.1 | text to picture; edit up to 4 pictures with an instruction | each side a multiple of 32, 256 to 2048; default 768x512; edit references 384 to 1024 (default 768), at most 4 megapixels | default 8 | 33 GB | 12 / 18 GB | Vulkan (15.7 times the CPU's denoise here) | Qwen Research Licence, **non-commercial** | [qwen-image.md](qwen-image.md) |
 | Z-Image-Turbo | text to picture only (no editing) | each side a multiple of 16, 256 to 2048; default 768x768 | 1 to 200, default 8 (distilled for 8) | 33 GB | 10 / 14 GB | Vulkan | Apache-2.0 | [zimage.md](zimage.md) |
+| FLUX.2 klein 9B and 4B | text to picture (editing with reference pictures is being built) | each side a multiple of 16, 256 to 2048; default 1024x1024 | 1 to 200, default 4 (distilled for 4) | 35 GB (4B: 16 GB) | 16 / 24 GB (4B: 8 / 12 GB) | Vulkan | 9B: FLUX Non-Commercial, gated on Hugging Face; 4B: Apache-2.0 | [flux2.md](flux2.md) |
 
-Both read the official diffusers checkpoint and quantize to int8 while loading (no conversion). Z-Image is the lighter one and the one with an
-open licence. Reached by `POST /v1/images/generations` (and `/v1/images/edits` for Qwen-Image), `coli run`, `coli chat` and the dashboard.
+All read the official diffusers checkpoint and quantize to int8 while loading (no conversion). Z-Image is the lighter one and the one with an
+open licence; FLUX.2 klein is the newest, and the 9B needs a Hugging Face login that has accepted its terms. Reached by `POST /v1/images/generations` (and `/v1/images/edits` for Qwen-Image), `coli run`, `coli chat` and the dashboard.
 Every finished picture is kept in `~/colibri-images`.
 
 ## 5. Music
@@ -201,7 +203,7 @@ write text. Reached through `POST /v1/systemone` ([systemone.md](systemone.md)).
 | `POST /v1/chat/completions`, `/v1/completions`, `/v1/messages` | every chat model (section 3) |
 | `POST /v1/audio/transcriptions` | Qwen3-ASR 0.6B and 1.7B (a dedicated recogniser); Gemma 4 E2B and E4B (a chat model asked to transcribe) |
 | `POST /v1/audio/speech` | Qwen3-TTS-0.6B-CustomVoice, 1.7B-CustomVoice, 1.7B-VoiceDesign, and the Base models (a cloned voice) |
-| `POST /v1/images/generations` | Qwen-Image-2.1, Z-Image-Turbo |
+| `POST /v1/images/generations` | Qwen-Image-2.1, Z-Image-Turbo, FLUX.2 klein 9B and 4B |
 | `POST /v1/images/edits` | Qwen-Image-2.1 |
 | `POST /v1/audio/music` | ACE-Step 1.5 |
 | `POST /v1/embeddings` | Qwen3-Embedding 0.6B, 4B, 8B |

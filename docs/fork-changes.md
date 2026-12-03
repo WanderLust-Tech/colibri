@@ -49,6 +49,7 @@ the clone that serves port 8000):
 | Dashboard: Runs on and Turn off/on per model | `7ae38131` | yes | yes | yes (2026-11-10): `web/dist` rebuilt in the live clone |
 | `context_length` on the model card | `26af52c9` | yes | yes | yes (2026-11-10): `gemma4.exe` and `qwen36.exe` relinked, router restarted |
 | Z-Image-Turbo (text to picture) | `feat/zimage` | yes (`6a506de9`) | yes | yes (2026-11-18), 2.21 |
+| FLUX.2 klein 9B and 4B (text to picture; editing not yet) | local main (2026-12-03) | no | yes | no, 2.45 |
 | Installing and removing models while it runs (`coli model install`, router API, dashboard) | `feat/model-installer` | yes (`6b0e6432`) | yes | yes (2026-11-19), 2.22 |
 | Embeddings, `/v1/embeddings` (Qwen3-Embedding) | `feat/embeddings` | yes (`a6a2407a`) | yes | yes (2026-11-20), 2.23 |
 | Reranking, `/v1/rerank` (Qwen3-Reranker); shared start; `coli embed` and `coli rerank` | `feat/reranker`, `feat/rerank-prefix` | yes (`ea3f4bda`, `f29d170c`) | yes | yes (2026-11-20), 2.24, 2.25 |
@@ -988,6 +989,21 @@ reading ran at 87 tok/s. The Qwen engine had put its experts into the same frame
 - **Not done**: prompt reading (a 1.6k-token prompt still takes 14-20 s, a 6.2k-token one 109 s, against 1.3 s for the same size on Qwen3-Coder): the chain takes one row,
   so a prompt chunk goes through the per-matrix path (idea I1; done in 2.46); and the remaining gap between the device's own time and the step's wall time is the dispatches' gaps
   (about 670 small ones a token).
+
+### 2.45 FLUX.2 klein (local main, 2026-12-03; not pushed, not deployed)
+
+- **A third picture model**, `c/flux2` ([flux2.md](flux2.md)): black-forest-labs/FLUX.2-klein-9B (FLUX Non-Commercial, gated) and -4B
+  (Apache-2.0). A Qwen3 text encoder read at layers 9, 18 and 27 over a 512-token prompt, a 4-axis-RoPE transformer of double and
+  single blocks, a 32-channel VAE with batch-norm latents; four steps, no guidance. Written beside `zimage.c` and held to diffusers stage by
+  stage: on the real 4B every stage is within 1e-5 of a float32 reference, and CI builds a random tiny pipeline (`flux2-tiny-check`).
+- **On the card**: the whole transformer step is one chain (`flux2_chain.h`), the VAE decoder runs on the device (`flux2_vae_vk.h`), with
+  a new GroupNorm op for the chain (`shaders/chain_gn.comp`, additive, built on first use). 1024x1024 in 28 s (9B) and 17 s (4B) warm.
+- **The surfaces**: the `--serve` line protocol (12 serve tests), the `flux2` family and the two catalog models (each folder names itself
+  with `colibri-model-id.txt`, the repository's single-file copy and gallery are not downloaded), `coli run`, `coli plan` (the encoder's
+  unread layers are not counted), the gateway and the dashboard through the generic image route. Nothing in the dashboard or the VS Code
+  extension needed to change; the dashboard still sends its own 8 steps, twice what the distilled klein needs.
+- Open: editing with reference pictures (the VAE encoder and the reference tokens), a flash-attention kernel (the attention is 80% of the
+  device time), the sanitizer job has not been run (no sanitizers on this Windows toolchain).
 
 ### 2.44 The engine side of upstream, merged (branch `merge-upstream`, 2026-11-25; merged, pushed (`9d5b43e3`) and live)
 

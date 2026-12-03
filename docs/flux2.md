@@ -1,8 +1,8 @@
 # FLUX.2 klein (working notes, in progress)
 
-Status: **2026-12-03: text to picture works, on the CPU and on the Vulkan card** (`c/flux2.c`, F0 to F4 below), 4B and 9B,
-held to diffusers stage by stage. Not built yet: `--serve` and the gateway, the router and installer, editing with
-reference pictures. This file is the spec the port is built and tested against; it is
+Status: **2026-12-03: text to picture works, on the CPU and on the Vulkan card, through the router, the installer, `coli run` and
+the dashboard** (`c/flux2.c`, F0 to F5 below), 4B and 9B, held to diffusers stage by stage. Not built yet: editing with
+reference pictures (F6). This file is the spec the port is built and tested against; it is
 read from the diffusers 0.43 source (`pipeline_flux2_klein.py`, `transformer_flux2.py`) and the model folders'
 `config.json` files, not from memory. Target: `black-forest-labs/FLUX.2-klein-9B` (FLUX Non-Commercial licence,
 gated: a Hugging Face token that has accepted the licence). The same code must also run `FLUX.2-klein-4B`
@@ -66,6 +66,29 @@ gated: a Hugging Face token that has accepted the licence). The same code must a
 - A 32-channel VAE with batch-norm latent statistics, a 2x2 latent patch, and (for editing) the encoder.
 - The transformer blocks above: shared modulation, joint double blocks, fused single blocks, 4-axis RoPE.
 - Reference tokens with their own position offsets.
+
+## Using it
+
+```
+coli model install flux2-klein-4b        # Apache-2.0, 16 GB
+coli model install flux2-klein-9b        # non-commercial, 35 GB; needs a Hugging Face token that has accepted the terms
+coli run --model ~/colibri-models/flux2-klein-9b --size 1024x1024 "a red fox in the snow"
+```
+
+The 9B's repository is gated: accept its terms on huggingface.co, make a read token, and put it in `HF_TOKEN` or
+`~/.cache/huggingface/token` (the installer reads both and sends it to huggingface.co only). A folder made by hand needs a
+`colibri-model-id.txt` (`flux2-klein-9b-colibri`, then a display name) if two klein folders are installed, because both are one pipeline
+class and would otherwise get the family's one id; the installer writes it.
+
+Through the router, a klein model is `flux2-klein-9b-colibri` or `flux2-klein-4b-colibri` on `POST /v1/images/generations`
+(`size`, `steps`, `seed`; the default is 1024x1024 in 4 steps), and the dashboard lists it with the other picture models. The
+distilled klein is run without guidance: more than 4 steps is slower and no better, and there is no negative prompt. Sizes are
+multiples of 16 from 256 to 2048. The router runs it on the card when `--gpu auto` finds room (about 14 GB for the 9B, 6 GB for the 4B,
+plus a picture's buffers) and on the CPU otherwise.
+
+Settings, all environment variables of the engine: `COLI_IMG_BITS=8|16|32` (weight storage, default int8 rows),
+`COLI_IMG_TE=resident|stage` (keep the text encoder loaded: the serve default), `FLUX2_ATTN=coop` (the attention on the matrix units),
+`FLUX2_VAE_CPU=1` (decode on the CPU), `FLUX2_PROF=1`, `COLI_VK_CHAIN=0` (no chain: the matrices go to the card one by one).
 
 ## Order of work
 

@@ -19,7 +19,9 @@ coli model uninstall z-image-turbo   show what goes and how much space it frees,
 
 * `install` shows the download size, the licence note and what this machine makes of it (does it fit in RAM, is there room on the
   disk) and asks. Without a terminal, or with `--yes`, it does not ask, so a script has to say so. Qwen-Image-2.1 for example is
-  under the Qwen Research License (non-commercial); Z-Image-Turbo is Apache-2.0.
+  under the Qwen Research License (non-commercial); Z-Image-Turbo is Apache-2.0; FLUX.2 klein 9B is non-commercial and gated, so it
+  needs a Hugging Face token that has accepted its terms (`HF_TOKEN`, or `~/.cache/huggingface/token`); the 4B is Apache-2.0.
+  An installed klein folder names itself (`colibri-model-id.txt`), because the 9B and the 4B are one pipeline class.
 * The licence line is what the model's repository declares on Hugging Face (read 2026-11-19), shortened; a licence that is not
   a standard one (the Qwen, GLM and Kimi licences) says so and points to the model page for its terms. It is information, not
   legal advice; `install` asks you to accept it, and `--yes` accepts it for you.

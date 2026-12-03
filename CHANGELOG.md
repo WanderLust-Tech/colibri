@@ -5,6 +5,16 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### FLUX.2 klein text to picture (`c/flux2`, 9B and 4B)
+
+A third picture model, from black-forest-labs' diffusers checkpoints, read as they are and quantized to int8 while loading: the 9B
+(FLUX Non-Commercial licence, gated on Hugging Face) and the 4B (Apache-2.0). Four steps, no guidance; sizes are multiples of 16 from 256 to
+2048. The engine is held to diffusers stage by stage (the real 4B to within 1e-5 of a float32 reference) and runs on the Vulkan card as one
+chain, with the VAE decoder on the device too: a 1024x1024 picture takes 28 s (9B) or 17 s (4B) on an RTX 5090, against 99 s and 49 s for
+512x512 on the CPU. Installable with `coli model install flux2-klein-9b` (a Hugging Face token that has accepted the terms) or
+`flux2-klein-4b`; served on `/v1/images/generations`, `coli run`, `coli chat` and the dashboard. Editing with reference pictures is not
+built yet. See [docs/flux2.md](docs/flux2.md).
+
 ### A picture in a chat is read once, not on every turn (Qwen3.6)
 
 A chat that kept a screenshot in its history paid for it again on every turn: the vision tower ran on the CPU each time
