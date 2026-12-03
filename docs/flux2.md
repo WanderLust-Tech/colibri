@@ -114,7 +114,7 @@ engine with `make flux2 VK=1`; run with `COLI_VULKAN=1`. The text encoder can st
 |---|---|---|
 | prompt through the encoder | 1.3 s | 1.4 s |
 | 4 denoising steps | 13.6 s | 24 s |
-| with `FLUX2_ATTN=coop` | 9.6 s | about 15 s |
+| with `FLUX2_ATTN=coop` | 9.6 s | 18.4 s |
 | VAE decode | 2.1 s | 2.1 s |
 | first picture of a process (loads everything) | about 30 s | about 56 s |
 | on the CPU for comparison (512x512) | 49 s | 99 s |
@@ -127,6 +127,6 @@ integrated GPU the f32 kernel was faster for Qwen-Image; `COLI_VK_CHAIN_PROF=1` 
 
 On the real 4B (float32 diffusers reference, bf16 weights as stored): the four loop steps agree to 7.5e-6 and the VAE
 decode to 6e-7 with the chain and the device VAE; the tiny fixture agrees to the CPU's rounding. The VAE decode of 1024x1024
-went from 11.9 s to 2.4 s. 45 mutations of the device code and its glue are caught by the oracle on the card
-(`mut_flux2_vk.py`-style: a wrong modulation offset, a swapped gate and up half, a missing bias, a wrong GroupNorm group, ...);
-the two it cannot see are an epsilon of 1e-6 left out of a normalisation.
+went from 11.9 s to 2.4 s. 23 mutations of the device code and its glue were run against the oracle on the card (a wrong
+modulation offset, a swapped gate and up half, a missing bias, a wrong GroupNorm group, ...); 22 are caught, and the one it
+cannot see is an epsilon of 1e-6 left out of a normalisation.
