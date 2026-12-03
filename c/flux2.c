@@ -1378,10 +1378,151 @@ static int run_oracle(const char *model, const char *refdir){
     return rc;
 }
 
+/* ---- RNG: splitmix64 + Box-Muller -------------------------------------------- */
+
+static uint64_t g_rng;
+static uint64_t rng_next(void){
+    uint64_t z = (g_rng += 0x9E3779B97F4A7C15ull);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    return z ^ (z >> 31);
+}
+static void randn(float *x, size_t n, uint64_t seed){
+    g_rng = seed * 0x2545F4914F6CDD1Dull + 1;
+    for (size_t i = 0; i < n; i += 2) {
+        double u1 = ((rng_next() >> 11) + 1.0) / 9007199254740993.0, u2 = (rng_next() >> 11) / 9007199254740992.0;
+        double r = sqrt(-2.0 * log(u1)), a = 6.283185307179586 * u2;
+        x[i] = (float)(r * cos(a));
+        if (i + 1 < n) x[i + 1] = (float)(r * sin(a));
+    }
+}
+
+/* ---- PNG (stored deflate blocks: valid, uncompressed, no zlib) ---------------- */
+
+static uint32_t crc_tab[256];
+static void crc_init(void){
+    for (uint32_t n = 0; n < 256; n++) {
+        uint32_t c = n;
+        for (int k = 0; k < 8; k++) c = c & 1 ? 0xedb88320u ^ (c >> 1) : c >> 1;
+        crc_tab[n] = c;
+    }
+}
+static uint32_t crc_upd(uint32_t c, const uint8_t *b, size_t n){
+    for (size_t i = 0; i < n; i++) c = crc_tab[(c ^ b[i]) & 0xff] ^ (c >> 8);
+    return c;
+}
+static void be32(uint8_t *p, uint32_t v){ p[0] = v >> 24; p[1] = v >> 16; p[2] = v >> 8; p[3] = v; }
+static void png_chunk(FILE *f, const char *type, const uint8_t *data, uint32_t n){
+    uint8_t h[8]; be32(h, n); memcpy(h + 4, type, 4);
+    fwrite(h, 1, 8, f);
+    if (n) fwrite(data, 1, n, f);
+    uint32_t c = crc_upd(0xffffffffu, (const uint8_t *)type, 4);
+    c = crc_upd(c, data, n) ^ 0xffffffffu;
+    uint8_t t[4]; be32(t, c); fwrite(t, 1, 4, f);
+}
+static int write_png(const char *path, const uint8_t *rgba, int w, int h){
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
+    crc_init();
+    static const uint8_t sig[8] = { 0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n' };
+    fwrite(sig, 1, 8, f);
+    uint8_t ih[13]; be32(ih, w); be32(ih + 4, h); ih[8] = 8; ih[9] = 6; ih[10] = ih[11] = ih[12] = 0;
+    png_chunk(f, "IHDR", ih, 13);
+    size_t raw_n = (size_t)h * (1 + (size_t)w * 4);
+    uint8_t *raw = xmalloc(raw_n);
+    for (int y = 0; y < h; y++) { raw[(size_t)y * (1 + w * 4)] = 0; memcpy(raw + (size_t)y * (1 + w * 4) + 1, rgba + (size_t)y * w * 4, (size_t)w * 4); }
+    size_t blocks = (raw_n + 65534) / 65535;
+    size_t z_n = 2 + raw_n + blocks * 5 + 4;
+    uint8_t *z = xmalloc(z_n), *o = z;
+    *o++ = 0x78; *o++ = 0x01;
+    uint32_t a = 1, b = 0;
+    for (size_t off = 0; off < raw_n; off += 65535) {
+        size_t n = raw_n - off < 65535 ? raw_n - off : 65535;
+        *o++ = off + n == raw_n ? 1 : 0;
+        *o++ = n & 0xff; *o++ = n >> 8; *o++ = ~n & 0xff; *o++ = (~n >> 8) & 0xff;
+        memcpy(o, raw + off, n); o += n;
+    }
+    for (size_t i = 0; i < raw_n; i++) { a = (a + raw[i]) % 65521; b = (b + a) % 65521; }
+    be32(o, (b << 16) | a); o += 4;
+    png_chunk(f, "IDAT", z, (uint32_t)(o - z));
+    png_chunk(f, "IEND", NULL, 0);
+    free(raw); free(z);
+    return fclose(f);
+}
+
+
+/* ---- the pipeline: prompt, noise, loop, decode ----------------------------------------------------- */
+
+static void dit_free(Dit *d){
+    if (!d->loaded) return;
+    lin_free(&d->xe); lin_free(&d->ce); lin_free(&d->t1); lin_free(&d->t2); lin_free(&d->mi); lin_free(&d->mt);
+    lin_free(&d->ms); lin_free(&d->no); lin_free(&d->po);
+    for (int l = 0; l < d->nd; l++) {
+        DBlock *B = &d->D[l];
+        lin_free(&B->q); lin_free(&B->k); lin_free(&B->v); lin_free(&B->o); lin_free(&B->aq); lin_free(&B->ak);
+        lin_free(&B->av); lin_free(&B->ao); lin_free(&B->fi); lin_free(&B->fo); lin_free(&B->cfi); lin_free(&B->cfo);
+        free(B->nq); free(B->nk); free(B->naq); free(B->nak);
+    }
+    for (int l = 0; l < d->ns; l++) { lin_free(&d->Sg[l].qkvm); lin_free(&d->Sg[l].out); free(d->Sg[l].nq); free(d->Sg[l].nk); }
+    free(d->D); free(d->Sg);
+    d->D = NULL; d->Sg = NULL; d->loaded = 0;
+}
+
+/* Sizes: each side a multiple of 16 (the VAE's 8 times the 2x2 latent patch), 256 to 2048. */
+#define FLUX2_MIN_SIDE 256
+#define FLUX2_MAX_SIDE 2048
+static int check_size(int w, int h, int steps, char *msg, size_t n){
+    if (w % 16 || h % 16 || w < FLUX2_MIN_SIDE || h < FLUX2_MIN_SIDE || w > FLUX2_MAX_SIDE || h > FLUX2_MAX_SIDE) {
+        snprintf(msg, n, "size must be a multiple of 16, from %d to %d on each side (got %dx%d)", FLUX2_MIN_SIDE, FLUX2_MAX_SIDE, w, h);
+        return 1;
+    }
+    if (steps < 1 || steps > 200) { snprintf(msg, n, "steps must be from 1 to 200 (got %d)", steps); return 1; }
+    return 0;
+}
+
+/* Text to picture: the prompt through the encoder (then freed, so the transformer has the memory), noise from the
+ * seed, the loop, the decode. rgba[width x height x 4]; tm = encode, denoise, decode seconds. */
+static int flux2_generate(Te *te, Dit *dit, Vae *vae, const char *model, const char *prompt, int width, int height,
+                          int steps, uint64_t seed, uint8_t *rgba, double tm[3], char *msg, size_t msgn){
+    if (check_size(width, height, steps, msg, msgn)) return 1;
+    double t0 = now_s();
+    int n_real; int *ids = te_encode_prompt(te, prompt, &n_real);
+    te_load(te, model);
+    float *emb = te_forward(te, ids, n_real);
+    free(ids);
+    te_unload(te);
+    tm[0] = now_s() - t0;
+
+    t0 = now_s();
+    dit_load(dit, model);
+    const int gh = height / 16, gw = width / 16, Ni = gh * gw, C = dit->in_ch, Nt = TE_SEQ;
+    if (dit->joint != TE_TAPS * te->hidden) { snprintf(msg, msgn, "the transformer wants %d-wide text rows, the encoder makes %d", dit->joint, TE_TAPS * te->hidden); free(emb); return 1; }
+    float *lat = fmalloc((size_t)Ni * C), *x = fmalloc((size_t)Ni * C);
+    randn(lat, (size_t)Ni * C, seed);
+    for (int n = 0; n < Ni; n++) for (int c = 0; c < C; c++) x[(int64_t)n * C + c] = lat[(int64_t)c * Ni + n];
+    int64_t *tids = xmalloc(sizeof(int64_t) * (size_t)Nt * 4), *iids = xmalloc(sizeof(int64_t) * (size_t)Ni * 4);
+    for (int i = 0; i < Nt; i++) { tids[i * 4] = tids[i * 4 + 1] = tids[i * 4 + 2] = 0; tids[i * 4 + 3] = i; }
+    flux2_img_ids(gh, gw, iids, 0);
+    Sched sc; sched_make(&sc, Ni, steps);
+    flux2_denoise(dit, emb, Nt, tids, x, Ni, iids, NULL, 0, NULL, &sc, NULL, NULL);
+    free(emb); free(lat); free(tids); free(iids);
+    tm[1] = now_s() - t0;
+
+    t0 = now_s();
+    vae_load(vae, model);
+    float *z = fmalloc((size_t)vae->latent_ch * 4 * Ni);
+    flux2_unpatch(vae, x, gh, gw, z);
+    vae_decode(vae, z, 2 * gh, 2 * gw, rgba, NULL);
+    free(z); free(x);
+    tm[2] = now_s() - t0;
+    return 0;
+}
+
 static void usage(void){
     fprintf(stderr,
-        "usage: flux2 --model DIR --ref REFDIR   compare every stage with a reference dump (tools/flux2_ref.py)\n"
-        "       (text to picture, serving and editing are not built yet)\n"
+        "usage: flux2 --model DIR --prompt TEXT [--width 1024] [--height 1024] [--steps 4] [--seed N] --out FILE.png\n"
+        "       flux2 --model DIR --ref REFDIR   compare every stage with a reference dump (tools/flux2_ref.py)\n"
+        "       (serving and editing with reference pictures are not built yet)\n"
         "env:   COLI_IMG_BITS=8|16|32 weight storage (default 8: int8 rows)\n"
         "       COLI_IMG_ACT8=0  f32 activations in the DiT (default where VNNI exists: int8)\n"
         "       COLI_IMG_LOAD_THREADS=n  layers loaded at once (default 4)\n");
@@ -1389,11 +1530,19 @@ static void usage(void){
 
 int main(int argc, char **argv){
     coli_serve_binary_mode();
-    const char *model = NULL, *ref = NULL;
+    const char *model = NULL, *ref = NULL, *prompt = NULL, *out = NULL;
+    int width = 1024, height = 1024, steps = 4;
+    uint64_t seed = 42; int seed_set = 0;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
         if (!strcmp(a, "--model") && v) { model = v; i++; }
         else if (!strcmp(a, "--ref") && v) { ref = v; i++; }
+        else if (!strcmp(a, "--prompt") && v) { prompt = v; i++; }
+        else if (!strcmp(a, "--out") && v) { out = v; i++; }
+        else if (!strcmp(a, "--width") && v) { width = atoi(v); i++; }
+        else if (!strcmp(a, "--height") && v) { height = atoi(v); i++; }
+        else if (!strcmp(a, "--steps") && v) { steps = atoi(v); i++; }
+        else if (!strcmp(a, "--seed") && v) { seed = strtoull(v, NULL, 10); seed_set = 1; i++; }
         else if (!strcmp(a, "--threads") && v) {
 #ifdef _OPENMP
             omp_set_num_threads(atoi(v));
@@ -1402,7 +1551,7 @@ int main(int argc, char **argv){
         }
         else { usage(); return 2; }
     }
-    if (!model || !ref) { usage(); return 2; }
+    if (!model || (!ref && (!prompt || !out))) { usage(); return 2; }
     const char *b = getenv("COLI_IMG_BITS");
     if (b && *b) { g_bits = atoi(b); if (g_bits != 8 && g_bits != 16 && g_bits != 32) { usage(); return 2; } }
     const char *a8 = getenv("COLI_IMG_ACT8");
@@ -1411,5 +1560,19 @@ int main(int argc, char **argv){
     g_act8 = 0;
 #endif
     g_prof = getenv("FLUX2_PROF") != NULL;
-    return run_oracle(model, ref);
+    if (ref) return run_oracle(model, ref);
+    if (!seed_set) seed = (uint64_t)time(NULL);
+    static Te te; static Dit dit; static Vae vae;
+    te_config(&te, model); te_tokenizer(&te, model); dit_config(&dit, model); vae_config(&vae, model);
+    char msg[512];
+    if (check_size(width, height, steps, msg, sizeof msg)) { fprintf(stderr, "%s\n", msg); return 2; }
+    uint8_t *rgba = xmalloc((size_t)width * height * 4);
+    double tm[3];
+    if (flux2_generate(&te, &dit, &vae, model, prompt, width, height, steps, seed, rgba, tm, msg, sizeof msg)) {
+        fprintf(stderr, "[flux2] %s\n", msg); return 1;
+    }
+    if (write_png(out, rgba, width, height)) { fprintf(stderr, "[flux2] cannot write %s\n", out); return 1; }
+    fprintf(stderr, "[flux2] %s  %dx%d  %d steps  seed %llu  encode %.1f s  denoise %.1f s  decode %.1f s\n",
+            out, width, height, steps, (unsigned long long)seed, tm[0], tm[1], tm[2]);
+    return 0;
 }
