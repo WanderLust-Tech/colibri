@@ -50,7 +50,7 @@ the clone that serves port 8000):
 | `context_length` on the model card | `26af52c9` | yes | yes | yes (2026-11-10): `gemma4.exe` and `qwen36.exe` relinked, router restarted |
 | Z-Image-Turbo (text to picture) | `feat/zimage` | yes (`6a506de9`) | yes | yes (2026-11-18), 2.21 |
 | FLUX.2 klein 9B and 4B (text to picture and editing with reference pictures) | local main (2026-12-03) | yes (`0174bb79`) | yes | yes (2026-12-03: text to picture, then editing); both models uninstalled the same day (the user found the pictures mundane), the code stays, 2.45 |
-| JoyCaption Beta One (a picture in, a caption out; `joycaption.c`, family `joycaption`) | local main (2026-12-04) | no | no | no, 2.46 |
+| JoyCaption Beta One (a picture in, a caption out; `joycaption.c`, family `joycaption`) | local main (2026-12-04) | yes (`3b28fcdd`); the decode chain no | yes | yes (2026-12-04, per-matrix path); the decode chain no, 2.46 |
 | Installing and removing models while it runs (`coli model install`, router API, dashboard) | `feat/model-installer` | yes (`6b0e6432`) | yes | yes (2026-11-19), 2.22 |
 | Embeddings, `/v1/embeddings` (Qwen3-Embedding) | `feat/embeddings` | yes (`a6a2407a`) | yes | yes (2026-11-20), 2.23 |
 | Reranking, `/v1/rerank` (Qwen3-Reranker); shared start; `coli embed` and `coli rerank` | `feat/reranker`, `feat/rerank-prefix` | yes (`ea3f4bda`, `f29d170c`) | yes | yes (2026-11-20), 2.24, 2.25 |
@@ -1006,8 +1006,10 @@ reading ran at 87 tok/s. The Qwen engine had put its experts into the same frame
   (`coli model install joycaption-beta-one`, rank 0 so `coli setup` never recommends a captioner as the chat model), the gateway's template and picture
   hooks (`llava_chat.py`, `tools/llava_image.py`, `render_chat_joycaption`, `expand_joycaption_images`: one picture in the first user message, the engine's
   own token count in the prompt, no tools), the READMEs and the site, the CI job `joycaption-tiny-check`. The dashboard, router and extension needed no change.
-- Measured on the RTX 5090: a picture and a 787-token prompt read in 5.6 s the first time, then 21 tokens a second; 2.6 on the CPU.
-- Open: a decode chain on the card (the whole step in one submission; 60 to 100 tokens a second is what an 8B should do), the tower on the card, JSON mode
+- **The decode chain** (`joycaption_chain.h`, after the planner's `acestep_lm_vk.h`): the layers on the card, a step of any number of rows, the host's KV cache kept
+  canonical and a device mirror per conversation. Held to transformers on the card (6e-7), 15 mutations of it caught, serve tests on the card. The real model:
+  a picture and a 787-token prompt in 2.4 s (5.6 before) and 79 tokens a second (21 before); the caption is the same words. 2.6 tokens a second on the CPU.
+- Open: the tower on the card, the chain's last factor of two (12.6 ms a token against a floor of 5), JSON mode
   and tools, several pictures, caption modes in the dashboard.
 
 ### 2.45 FLUX.2 klein (local main, 2026-12-03; not pushed, not deployed)

@@ -596,6 +596,10 @@ static void seq_init(Model *m, Seq *q){
 
 typedef struct { int start, ntok; uint8_t *pix; float *feat; uint64_t key; } ImgSpan;
 
+#ifdef COLI_VULKAN
+#include "joycaption_chain.h"   /* the layers on the device, a step at a time */
+#endif
+
 static const ImgSpan *span_at(const ImgSpan *sp, int nsp, int p){
     for (int i = 0; i < nsp; i++) if (p >= sp[i].start && p < sp[i].start + sp[i].ntok) return &sp[i];
     return NULL;
@@ -637,6 +641,13 @@ static float *forward(Model *m, Seq *q, const int *ids, int S, int pos0, const I
     float *h = fmalloc((size_t)S * D), *qq = fmalloc((size_t)S * qd), *k = fmalloc((size_t)S * kvd), *v = fmalloc((size_t)S * kvd);
     float *a = fmalloc((size_t)S * qd), *gt = fmalloc((size_t)S * I), *up = fmalloc((size_t)S * I);
     if (g_tap_emb) memcpy(g_tap_emb, x, (size_t)S * D * 4);
+#ifdef COLI_VULKAN
+    {   /* the whole step on the device when the chain takes it; its new keys and values are in the host's cache then */
+        float *lg = NULL;
+        if (jcc_forward(m, q, x, S, pos0, all, &lg)) { free(x); free(h); free(qq); free(k); free(v); free(a); free(gt); free(up); return all ? NULL : lg; }
+        jcc_cpu_step(q, pos0);
+    }
+#endif
     for (int l = 0; l < c->nl; l++) {
         Layer *y = &m->L[l];
         rmsnorm_rows(h, x, y->ln1, S, D, c->eps);
@@ -1212,9 +1223,20 @@ int main(int argc, char **argv){
     vk_init();
     static Model m;
     model_load(&m, snap, ref ? 1024 : ctx);
-    if (ref) { int rc = run_oracle(&m, snap, ref); if (g_prof) fprintf(stderr, "[joycaption] linears %.2f s, attention %.2f s\n", g_t_lin, g_t_att); return rc; }
+    if (ref) { int rc = run_oracle(&m, snap, ref);
+#ifdef COLI_VULKAN
+        jcc_report();
+#endif
+        if (g_prof) fprintf(stderr, "[joycaption] linears %.2f s, attention %.2f s\n", g_t_lin, g_t_att); return rc; }
     static Tok T; load_tok(&T, snap);
-    if (prompt) return one_caption(&m, &T, pic, prompt, ntok);
+    if (prompt) { int rc = one_caption(&m, &T, pic, prompt, ntok);
+#ifdef COLI_VULKAN
+        jcc_report();
+#endif
+        return rc; }
     serve_loop(&m, &T, ctx, n_slots);
+#ifdef COLI_VULKAN
+    jcc_report();
+#endif
     return 0;
 }

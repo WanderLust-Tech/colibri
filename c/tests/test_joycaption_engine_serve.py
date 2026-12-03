@@ -105,6 +105,51 @@ class EngineServe(unittest.TestCase):
         self.assertGreater(self.ask("fits")[1]["completion_tokens"], 0)
 
 
+@unittest.skipUnless(TINY and ENGINE.exists() and os.environ.get("COLI_VULKAN") == "1",
+                     "needs COLI_VULKAN=1 (a card), JOYCAPTION_TINY and a VK build of joycaption")
+class EngineChain(unittest.TestCase):
+    """The layers on the device (joycaption_chain.h) against the CPU path (JC_VK_CHAIN=0), same prompts, greedy: the same
+    words. The tiny model's logits differ in the last bits between the two, never enough to change a greedy choice here."""
+
+    @classmethod
+    def setUpClass(cls):
+        import openai_server
+        cls.engines = {}
+        for name, chain in (("chain", "1"), ("cpu", "0")):
+            with patch("openai_server.ARCH", "joycaption"):
+                cls.engines[name] = openai_server.Engine(
+                    ENGINE, TINY, cap=0, kv_slots=2,
+                    env=dict(os.environ, OMP_NUM_THREADS="2", CTX="4096", JC_BITS="16", JC_VK_CHAIN=chain))
+
+    @classmethod
+    def tearDownClass(cls):
+        for engine in cls.engines.values():
+            engine.close()
+
+    def ask(self, name, text, tokens=12, image=None, slot=0):
+        out = []
+        stats = self.engines[name].generate(prompt(text, image is not None), tokens, 0.0, 1.0, out.append, cache_slot=slot, image=image)
+        return "".join(out), stats
+
+    def test_the_same_words_with_a_picture_and_without(self):
+        for image in (None, picture(1)):
+            self.assertEqual(self.ask("chain", "describe the snow", image=image)[0], self.ask("cpu", "describe the snow", image=image)[0])
+
+    def test_a_conversation_that_outgrows_the_mirror(self):
+        # the mirror grows in steps of 2048 positions: a prompt a little under one step, and an answer that crosses it
+        long_text = "the snow showed the sneer " * 175                     # about 2050 tokens with the template (the toy tokenizer merges little)
+        chain = self.ask("chain", long_text, tokens=40)
+        self.assertEqual(chain[0], self.ask("cpu", long_text, tokens=40)[0])
+        self.assertGreater(chain[1]["prompt_tokens"] + chain[1]["completion_tokens"], 2048)
+
+    def test_two_conversations_take_the_mirror_in_turn_and_a_turn_extends_the_last(self):
+        a1 = self.ask("chain", "first conversation", slot=0)[0]
+        b1 = self.ask("chain", "second conversation", slot=1)[0]
+        self.assertEqual(self.ask("chain", "first conversation", slot=0)[0], a1)       # the mirror was the other one's: uploaded again
+        self.assertEqual(self.ask("chain", "second conversation", slot=1)[0], b1)
+        self.assertEqual(a1, self.ask("cpu", "first conversation", slot=0)[0])
+
+
 @unittest.skipUnless(TINY and ENGINE.exists(), "needs JOYCAPTION_TINY and a built joycaption")
 class EngineExit(unittest.TestCase):
     def test_eof_is_a_clean_exit(self):

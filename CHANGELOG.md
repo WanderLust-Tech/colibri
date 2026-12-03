@@ -10,8 +10,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 A captioning model, from fancyfeast's Hugging Face checkpoint as it is: a SigLIP tower, a projector and Llama 3.1 8B quantized to int8 while loading, served as an ordinary
 chat model with picture input (`coli model install joycaption-beta-one`; the dashboard, `coli chat`, the extension and any OpenAI client attach a picture and ask for a long
 description, a short one, a Stable Diffusion or MidJourney prompt or Danbooru tags). It is the fork's first dense Llama engine. Held to transformers on a tiny model stage by stage
-and, on the real weights, a caption word for word equal to bf16 transformers'; a picture and a 787-token prompt take 5.6 s on an RTX 5090 and the answer comes at 21 tokens
-a second (2.6 on the CPU). One picture per conversation, no tools. See [docs/joycaption.md](docs/joycaption.md).
+and, on the real weights, a caption word for word equal to bf16 transformers'; a picture and a 787-token prompt take 2.4 s on an RTX 5090 and the answer comes at 79 tokens
+a second, the layers running on the card as one chain (2.6 on the CPU). One picture per conversation, no tools. See [docs/joycaption.md](docs/joycaption.md).
 
 ### FLUX.2 klein text to picture (`c/flux2`, 9B and 4B)
 

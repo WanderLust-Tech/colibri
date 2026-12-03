@@ -14,7 +14,7 @@ can use it, and a caption can be sent on to Z-Image or Qwen-Image as a prompt.
 | licence | Llama 3.1 Community License (attribution and the acceptable-use policy apply); not gated on Hugging Face |
 | picture | any size, squashed to 384 x 384 (no crop, no padding); 27 x 27 = 729 tokens |
 | context | 131072 in the checkpoint; the engine's default is 8192 (`CTX`) |
-| speed (RTX 5090) | a picture and a 787-token prompt read in 5.6 s the first time (the weights go to the card), then 21 tokens a second |
+| speed (RTX 5090) | a picture and a 787-token prompt read in 2.4 s (the tower 1 s of it), then 79 tokens a second; 21 before the decode chain, 5.6 s for the prompt |
 | speed (CPU, 8 performance cores) | 15 s for the same prompt, 2.6 tokens a second |
 
 ## Using it
@@ -79,8 +79,15 @@ The checkpoint is read where it lies (sharded safetensors, no conversion step) a
 - **Projector**: Linear, exact GELU, Linear, to 4096.
 - **Language model**: Llama 3.1: 32 layers, 32 heads over 8 KV heads of 128, SwiGLU 14336, RMSNorm 1e-5, RoPE (rotate-half form) with the
   `llama3` frequency scaling (factor 8, low 1, high 4, original 8192, theta 500000), an untied head over 128256 tokens. Int8 rows with
-  one scale each (`JC_BITS=16` keeps bf16, `32` f32); the matrices run on the card through the per-matrix Vulkan path when
-  `COLI_VULKAN=1`. The keys and values are f32.
+  one scale each (`JC_BITS=16` keeps bf16, `32` f32). With `COLI_VULKAN=1` the layers run on the card as **a chain** (`joycaption_chain.h`, the
+  dense chain of the speech and planner engines: norm, q/k/v, RoPE, the new keys and values into the device's cache, attention over it, o, the
+  residual, norm, gate, up, SwiGLU, down, residual, layer after layer with the residual stream never leaving the device, then the final norm
+  and the head): a prompt chunk of 256 rows or a decode row alike, the tiled GEMM doing the prompt. Only the embedding rows go up and the
+  logits come down. The keys and values are f32; the host's cache stays canonical (every step copies its new rows back), and the device
+  holds a mirror for the one conversation it last served, uploaded from the host when another conversation takes it and grown in steps of
+  2048 positions, so prefix reuse, a rewind and the CPU path see what they always saw. `JC_VK_CHAIN=0` (or `COLI_VK_CHAIN=0`) keeps the
+  matrices going to the card one by one. A step the chain declines (no room for the mirror, a device lost) runs on the CPU and the
+  conversation goes on.
 - **Serving** (`docs/serve_protocol.md`): the mux protocol of the other chat engines. `CAPS vision=1 img_tokens=729 ctx=N`; an
   `IMAGE <id> 442368 27 27` frame of RGB bytes before the `SUBMIT`; the prompt's picture-token run must be exactly the tokens a
   picture makes. Every prompt row is keyed (token id, or for the picture's rows a hash of its pixels), so a conversation that
@@ -114,7 +121,10 @@ disk. `joycaption --model DIR --ref DIR/ref` compares every stage:
 It is the CI job `joycaption-tiny-check`, with 8 serve tests (`tests/test_joycaption_engine_serve.py`: the handshake, a stable greedy
 reply, a picture that changes the reply and another that changes it again, KV reuse and what a different picture keeps, refusals that
 leave the engine ready, two conversations, a prompt that does not fit, EOF), the gateway tests (`tests/test_joycaption_gateway.py`)
-and 40 mutations of the engine (a wrong rope sign, adjacent pairs, theta, each branch of the frequency ramp, the scale, causality, the
+and 40 mutations of the engine, 15 more of the chain (a wrong rope position, keys not rotated, the attention's base, values cached at the wrong place or
+layer, SwiGLU as an add, a norm weight, the final norm's row, a dropped residual, the host's rows, the scale, a mirror upload skipped, an owner change
+not noticed, a CPU step that does not lower the mirror) all caught, and the oracle and the serve tests also run on the card (`COLI_VULKAN=1`: the chain's
+logits agree with transformers to 6e-7, a conversation that outgrows the mirror says what the CPU says) (a wrong rope sign, adjacent pairs, theta, each branch of the frequency ramp, the scale, causality, the
 KV head map, eps, a dropped weight, the gate and up halves swapped, a skipped residual or norm, picture rows not substituted, the
 tower's eps, GELU variant, feature layer, patch order, positions, head count, normalisation, projector biases and activation, the
 dropped first token), all caught by the oracle but one, which is not a bug: moving every position by one changes nothing, because RoPE is relative.
@@ -131,8 +141,8 @@ tokens reused (`usage.prompt_tokens_details.cached_tokens`): the picture's rows 
 
 ## Not done
 
-- No Vulkan chain (the whole step in one submission, as for Gemma 4): the matrices go to the card one by one, 21 tokens a second
-  against the 60 to 100 a chain would give an 8B model.
+- The decode runs at 79 tokens a second, 12.6 ms a token: the weights are 8.5 GB and the card reads 1.8 TB a second, so about 5 ms is the
+  floor; the gap is the step's many small submissions and the attention's per-head work (`COLI_VK_CHAIN_PROF=1` would say where).
 - The tower runs on the CPU (1 s a picture): it is the f32 part, and small next to the prompt.
 - No grammar (JSON mode), no tools, no logprobs, no batching of conversations in one decode step (several `KV_SLOTS` take turns).
 - One picture per conversation; the context window is f32 keys and values (2 GB at 8192 tokens).
