@@ -368,6 +368,8 @@ static void te_load(Te *te, const char *model){
         lin_load(&te->S, TN("mlp.gate_proj.weight"), te->inter, H, g_bits, &L->gate);
         lin_load(&te->S, TN("mlp.up_proj.weight"), te->inter, H, g_bits, &L->up);
         lin_load(&te->S, TN("mlp.down_proj.weight"), H, te->inter, g_bits, &L->down);
+        { Lin *all[] = { &L->q, &L->k, &L->v, &L->o, &L->gate, &L->up, &L->down };
+          for (size_t i = 0; i < sizeof all / sizeof *all; i++) all[i]->gpu = 1; }   /* the card, when there is one */
         L->ln1 = vec_load(&te->S, TN("input_layernorm.weight"), H);
         L->ln2 = vec_load(&te->S, TN("post_attention_layernorm.weight"), H);
         L->qn = vec_load(&te->S, TN("self_attn.q_norm.weight"), te->hd);
@@ -504,8 +506,10 @@ static float *te_forward(Te *te, const int *ids, int n_real){
 /* Double-stream block: separate image and text projections (to_q/k/v, add_q/k/v_proj), one joint attention over
  * [text ; image], separate output projections and feed-forwards. Single-stream block: one fused projection to q, k, v
  * and the SwiGLU's two halves, one fused output projection. No bias anywhere. */
-typedef struct { Lin q, k, v, o, aq, ak, av, ao, fi, fo, cfi, cfo; float *nq, *nk, *naq, *nak; } DBlock;
-typedef struct { Lin qkvm, out; float *nq, *nk; } SBlock;
+typedef struct { Lin q, k, v, o, aq, ak, av, ao, fi, fo, cfi, cfo; float *nq, *nk, *naq, *nak;
+                Lin fg, fu, cfg, cfu; /* the chain's row views of fi and cfi (flux2_chain.h) */ } DBlock;
+typedef struct { Lin qkvm, out; float *nq, *nk;
+                Lin q, k, v, g, u, oa, om; /* the chain's views of qkvm and its copies of out's halves */ } SBlock;
 typedef struct {
     int dim, heads, hd, in_ch, joint, tch, nd, ns, inner;   /* inner = the feed-forward width (dim x mlp_ratio) */
     float eps, theta;
@@ -708,6 +712,10 @@ static void swiglu_rows(float *out, const float *in, int T, int n){
     }
 }
 
+#ifdef COLI_VULKAN
+#include "flux2_chain.h"   /* COLI_VK_CHAIN: the whole step on the device */
+#endif
+
 /* Taps for the oracle: any non-NULL pointer is filled (copied) when the forward passes that point. */
 typedef struct {
     float *temb, *mod_i, *mod_t, *mod_s, *xe, *ce, *norm_out;
@@ -729,14 +737,22 @@ static void dit_forward(Dit *d, const float *txt, int Nt, const float *img, int 
     if (tap && tap->mod_t) memcpy(tap->mod_t, mod_t, (size_t)6 * D * 4);
     if (tap && tap->mod_s) memcpy(tap->mod_s, mod_s, (size_t)3 * D * 4);
 
+    float *cs = fmalloc((size_t)N * hd), *sn = fmalloc((size_t)N * hd);
+    dit_rope_table(d, ids, N, cs, sn);
+#ifdef COLI_VULKAN
+    if (!tap && g_vk_ready) {      /* the whole step on the device; a tap run stays on the CPU */
+        float *emb = fmalloc(2 * D);
+        linear(emb, act, 1, &d->no);
+        int took = fc_step(d, txt, Nt, img, Ni, Ni, cs, sn, mod_i, mod_t, mod_s, emb, out);
+        free(emb);
+        if (took) { free(temb); free(act); free(mod_i); free(mod_t); free(mod_s); free(cs); free(sn); return; }
+    }
+#endif
     float *hs = fmalloc((size_t)N * D);                 /* [text ; image] */
     linear(hs, txt, Nt, &d->ce);
     linear(hs + (int64_t)Nt * D, img, Ni, &d->xe);
     if (tap && tap->ce) memcpy(tap->ce, hs, (size_t)Nt * D * 4);
     if (tap && tap->xe) memcpy(tap->xe, hs + (int64_t)Nt * D, (size_t)Ni * D * 4);
-
-    float *cs = fmalloc((size_t)N * hd), *sn = fmalloc((size_t)N * hd);
-    dit_rope_table(d, ids, N, cs, sn);
 
     int wide = 3 * D + 2 * I;                            /* the single block's fused projection */
     if (2 * I > wide) wide = 2 * I;
@@ -1461,7 +1477,12 @@ static void dit_free(Dit *d){
         DBlock *B = &d->D[l];
         lin_free(&B->q); lin_free(&B->k); lin_free(&B->v); lin_free(&B->o); lin_free(&B->aq); lin_free(&B->ak);
         lin_free(&B->av); lin_free(&B->ao); lin_free(&B->fi); lin_free(&B->fo); lin_free(&B->cfi); lin_free(&B->cfo);
+        lin_free(&B->fg); lin_free(&B->fu); lin_free(&B->cfg); lin_free(&B->cfu);
         free(B->nq); free(B->nk); free(B->naq); free(B->nak);
+    }
+    for (int l = 0; l < d->ns; l++) {
+        SBlock *S = &d->Sg[l];
+        lin_free(&S->q); lin_free(&S->k); lin_free(&S->v); lin_free(&S->g); lin_free(&S->u); lin_free(&S->oa); lin_free(&S->om);
     }
     for (int l = 0; l < d->ns; l++) { lin_free(&d->Sg[l].qkvm); lin_free(&d->Sg[l].out); free(d->Sg[l].nq); free(d->Sg[l].nk); }
     free(d->D); free(d->Sg);
@@ -1518,6 +1539,18 @@ static int flux2_generate(Te *te, Dit *dit, Vae *vae, const char *model, const c
     return 0;
 }
 
+static void flux2_vk_init(void){
+#ifdef COLI_VULKAN
+    if (!g_vk_tried) { g_vk_tried = 1; g_vk_ready = coli_vk_init_env("flux2"); }
+#endif
+}
+static void flux2_vk_report(void){
+#ifdef COLI_VULKAN
+    if (g_vk_ready) fprintf(stderr, "[VK] flux2: %llu matmuls on the GPU\n", coli_vk_matmul_calls());
+    fc_report();
+#endif
+}
+
 static void usage(void){
     fprintf(stderr,
         "usage: flux2 --model DIR --prompt TEXT [--width 1024] [--height 1024] [--steps 4] [--seed N] --out FILE.png\n"
@@ -1560,7 +1593,8 @@ int main(int argc, char **argv){
     g_act8 = 0;
 #endif
     g_prof = getenv("FLUX2_PROF") != NULL;
-    if (ref) return run_oracle(model, ref);
+    flux2_vk_init();
+    if (ref) { int rc = run_oracle(model, ref); flux2_vk_report(); return rc; }
     if (!seed_set) seed = (uint64_t)time(NULL);
     static Te te; static Dit dit; static Vae vae;
     te_config(&te, model); te_tokenizer(&te, model); dit_config(&dit, model); vae_config(&vae, model);
@@ -1574,5 +1608,6 @@ int main(int argc, char **argv){
     if (write_png(out, rgba, width, height)) { fprintf(stderr, "[flux2] cannot write %s\n", out); return 1; }
     fprintf(stderr, "[flux2] %s  %dx%d  %d steps  seed %llu  encode %.1f s  denoise %.1f s  decode %.1f s\n",
             out, width, height, steps, (unsigned long long)seed, tm[0], tm[1], tm[2]);
+    flux2_vk_report();
     return 0;
 }
