@@ -199,8 +199,10 @@ Qwen3-Coder licences were not checked here.
   ComfyUI gives Qwen-Image 2.1 the Wan 2.1 latent format, so a part of our VAE work is a start, but a video VAE works on
   many frames and the transformer and the umT5 text encoder are new. Video on the CPU or a shared card will be slow:
   measure a step before committing.
-- [ ] **D3. Flux.** Flux.1 schnell is Apache-2.0; Flux.1 dev is non-commercial; Flux.2's terms are reported two ways. For
-  personal use the licence matters less, but read it before building.
+- [x] **D3. Flux. Decided against, 2026-12-02.** Z-Image-Turbo (D1) is better for what we do, so a second
+  text-to-image family would cost a multi-day port and more weights on disk for no better pictures. Not
+  built, and the model loader still refuses a `FluxPipeline` folder with an "unknown family" error. Licences, if this is
+  ever reopened: Flux.1 schnell Apache-2.0, Flux.1 dev non-commercial, Flux.2 reported two ways.
 - [ ] **D4. Other image families:** Stable Diffusion 3.5 (community licence, free below a revenue limit), HiDream, Chroma,
   Kandinsky 5, HunyuanImage 2.1. Not looked at; only if D1 goes well.
 - [ ] **D5. Other video families:** LTX-Video (community licence with a revenue tier), HunyuanVideo (Tencent's community
