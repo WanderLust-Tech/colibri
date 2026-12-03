@@ -1166,20 +1166,22 @@ static void sched_make(Sched *s, int image_seq_len, int steps){
 
 /* the oracle's per-step check (a plain function: the engine is built with compilers that have no nested ones) */
 typedef struct { shards *R; int rc; int Ni, C; double lim; } StepCk;
-static void step_check(int i, const float *xs, void *ud);
+static int step_check(int i, const float *xs, void *ud);
 
 /* Euler sampling from the noise in x[Ni][C]: x += (sigma_next - sigma) * v. ref[Nr][C] and ref_ids[Nr][4] are the
  * reference pictures' tokens (Nr = 0 for text to picture); they ride along in every step and only the first Ni rows
- * of the prediction are used. txt_ids[Nt][4] and img_ids[Ni][4]. after(i, x) runs after step i; it may be NULL. */
-static void flux2_denoise(Dit *d, const float *txt, int Nt, const int64_t *txt_ids, float *x, int Ni,
+ * of the prediction are used. txt_ids[Nt][4] and img_ids[Ni][4]. after(i, x) runs after step i and stops the loop by returning
+ * non-zero (a cancelled request); it may be NULL. Returns 1 when it stopped the loop. */
+static int flux2_denoise(Dit *d, const float *txt, int Nt, const int64_t *txt_ids, float *x, int Ni,
                           const int64_t *img_ids, const float *ref, int Nr, const int64_t *ref_ids, const Sched *s,
-                          void (*after)(int step, const float *x, void *ud), void *ud){
+                          int (*after)(int step, const float *x, void *ud), void *ud){
     const int C = d->in_ch, N = Nt + Ni + Nr;
     int64_t *ids = xmalloc(sizeof(int64_t) * (size_t)N * 4);
     memcpy(ids, txt_ids, sizeof(int64_t) * (size_t)Nt * 4);
     memcpy(ids + (int64_t)Nt * 4, img_ids, sizeof(int64_t) * (size_t)Ni * 4);
     if (Nr) memcpy(ids + (int64_t)(Nt + Ni) * 4, ref_ids, sizeof(int64_t) * (size_t)Nr * 4);
     float *in = fmalloc((size_t)(Ni + Nr) * C), *pred = fmalloc((size_t)(Ni + Nr) * C);
+    int stopped = 0;
     for (int i = 0; i < s->steps; i++) {
         memcpy(in, x, (size_t)Ni * C * 4);
         if (Nr) memcpy(in + (int64_t)Ni * C, ref, (size_t)Nr * C * 4);
@@ -1187,9 +1189,10 @@ static void flux2_denoise(Dit *d, const float *txt, int Nt, const int64_t *txt_i
         float dt = s->sigma[i + 1] - s->sigma[i];
         #pragma omp parallel for schedule(static)
         for (int64_t j = 0; j < (int64_t)Ni * C; j++) x[j] += dt * pred[j];
-        if (after) after(i, x, ud);
+        if (after && after(i, x, ud)) { stopped = 1; break; }
     }
     free(ids); free(in); free(pred);
+    return stopped;
 }
 
 /* ---- oracle: every stage against a reference dump (tools/flux2_ref.py) ---------------- */
@@ -1224,14 +1227,15 @@ static float *ref_tensor(shards *S, const char *name, int64_t *n){
 /* int8 weights keep a few percent; f32 weights (COLI_IMG_BITS=32) must match to summation order */
 static double oracle_limit(double f32, double bf16, double i8){ return g_bits == 32 ? f32 : g_bits == 16 ? bf16 : i8; }
 
-static void step_check(int i, const float *xs, void *ud){
+static int step_check(int i, const float *xs, void *ud){
     StepCk *k = (StepCk *)ud; char nm[48]; int64_t nn = 0;
     snprintf(nm, sizeof nm, "latent_step%d", i);
     float *want = ref_tensor(k->R, nm, &nn);
-    if (!want || nn != (int64_t)k->Ni * k->C) { fprintf(stderr, "[oracle] %s: missing or the wrong size\n", nm); k->rc = 1; free(want); return; }
+    if (!want || nn != (int64_t)k->Ni * k->C) { fprintf(stderr, "[oracle] %s: missing or the wrong size\n", nm); k->rc = 1; free(want); return 0; }
     double r = cmp(nm, xs, want, (size_t)nn);
     if (!(r < k->lim)) { fprintf(stderr, "[oracle] %s: rel %.3e is over %.1e\n", nm, r, k->lim); k->rc = 1; }
     free(want);
+    return 0;
 }
 
 static int run_oracle(const char *model, const char *refdir){
@@ -1514,24 +1518,187 @@ static int check_size(int w, int h, int steps, char *msg, size_t n){
     return 0;
 }
 
-/* Text to picture: the prompt through the encoder (then freed, so the transformer has the memory), noise from the
- * seed, the loop, the decode. rgba[width x height x 4]; tm = encode, denoise, decode seconds. */
 static int g_te_resident;   /* COLI_IMG_TE=resident: the text encoder stays loaded (and on the card) between prompts */
+
+/* ---- serve ------------------------------------------------------------------- */
+
+/* Our own line reader on fd 0: stdio's buffer would hide a CANCEL that arrived
+ * together with the GEN from coli_serve_stdin_ready(). */
+/* The buffer grows up to QI_MAX_LINE: room for the pictures of an edit, base64 inside the GEN line
+ * (QI_MAX_EDIT_SRC pictures of up to 2048x2048 RGBA, the gateway's own limit, is about 90 MB). A longer
+ * line is read through to its newline and discarded, and read_line hands back
+ * "TOOLONG <id>" with the id found at its start, so the client that sent it
+ * gets an ERROR instead of waiting forever for an answer to a request the
+ * engine never saw. */
+#define QI_MAX_LINE ((size_t)96 << 20)
+static char *g_in; static size_t g_in_n, g_in_cap;
+static int g_skipping; static char g_skip_id[128];
+
+static void note_line_id(const char *buf, size_t n){
+    snprintf(g_skip_id, sizeof g_skip_id, "?");
+    const char *k = NULL;                /* memmem is not in the Windows CRT */
+    for (size_t i = 0; i + 6 <= (n < 4096 ? n : 4096); i++)
+        if (!memcmp(buf + i, "\"id\":\"", 6)) { k = buf + i; break; }
+    if (!k) return;
+    k += 6;
+    size_t i = 0;
+    while (i + 1 < sizeof g_skip_id && k + i < buf + n && k[i] != '"' && k[i] != '\\' && (unsigned char)k[i] >= 0x20) {
+        g_skip_id[i] = k[i]; i++;
+    }
+    g_skip_id[i] = 0;
+}
+
+static char *read_line(int block){
+    for (;;) {
+        char *nl = g_in_n ? memchr(g_in, '\n', g_in_n) : NULL;
+        if (nl) {
+            size_t len = (size_t)(nl - g_in);
+            char *line;
+            if (g_skipping) {                 /* the tail of an overlong line */
+                g_skipping = 0;
+                line = xmalloc(sizeof g_skip_id + 16);
+                snprintf(line, sizeof g_skip_id + 16, "TOOLONG %s", g_skip_id);
+            } else {
+                line = xmalloc(len + 1);
+                memcpy(line, g_in, len); line[len] = 0;
+            }
+            memmove(g_in, nl + 1, g_in_n - len - 1); g_in_n -= len + 1;
+            return line;
+        }
+        if (g_in_n == QI_MAX_LINE) {
+            if (!g_skipping) { note_line_id(g_in, g_in_n); g_skipping = 1; }
+            g_in_n = 0;
+        }
+        if (!block && !coli_serve_stdin_ready()) return NULL;
+        if (g_in_n == g_in_cap) {
+            size_t cap = g_in_cap ? g_in_cap * 2 : (size_t)1 << 16;
+            if (cap > QI_MAX_LINE) cap = QI_MAX_LINE;
+            char *grown = realloc(g_in, cap);
+            if (!grown) { fprintf(stderr, "[flux2] out of memory reading stdin\n"); exit(1); }
+            g_in = grown; g_in_cap = cap;
+        }
+        ssize_t r = read(0, g_in + g_in_n, g_in_cap - g_in_n);
+        if (r <= 0) return NULL;
+        g_in_n += (size_t)r;
+    }
+}
+
+static void send_error(const char *id, const char *m);
+static int g_cancel_pending;
+static char g_cancel_id[128];
+/* Lines that arrive while an image is being made and are not a CANCEL for it
+ * (a GEN from a client that gave up waiting, say) are kept for serve_loop,
+ * never dropped: a dropped GEN is a client waiting forever for its answer. */
+static char *g_later[64]; static int g_later_n;
+static int serve_cancelled(const char *id){
+    char *line;
+    while ((line = read_line(0))) {
+        if (strncmp(line, "CANCEL ", 7)) {
+            if (g_later_n < (int)(sizeof g_later / sizeof g_later[0])) { g_later[g_later_n++] = line; continue; }
+            if (!strncmp(line, "GEN ", 4)) {        /* the queue is full: answer rather than drop */
+                char *arena = NULL; jval *j = json_parse(line + 4, &arena);
+                jval *v = j ? json_get(j, "id") : NULL;
+                send_error(v && v->t == J_STR ? v->str : "?", "engine busy");
+                if (j) json_free(j);
+                free(arena);
+            }
+            free(line);
+            continue;
+        }
+        {
+            char *arena = NULL; jval *j = json_parse(line + 7, &arena);
+            jval *v = j ? json_get(j, "id") : NULL;
+            if (v && v->t == J_STR) { snprintf(g_cancel_id, sizeof g_cancel_id, "%s", v->str); g_cancel_pending = 1; }
+            if (j) json_free(j);
+            free(arena);
+        }
+        free(line);
+    }
+    return g_cancel_pending && !strcmp(g_cancel_id, id);
+}
+
+static void json_escape_out(const char *s){
+    for (; *s; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (c == '"' || c == '\\') printf("\\%c", c);
+        else if (c < 0x20) printf("\\u%04x", c);
+        else putchar(c);
+    }
+}
+static void send_error(const char *id, const char *m){
+    printf("ERROR {\"id\":\""); json_escape_out(id); printf("\",\"message\":\""); json_escape_out(m); printf("\"}\n");
+    fflush(stdout);
+}
+
+static void send_image(const char *id, int w, int h, uint64_t seed, int steps, const double tm[3], const uint8_t *rgba){
+    printf("IMAGE {\"id\":\""); json_escape_out(id);
+    printf("\",\"width\":%d,\"height\":%d,\"channels\":4,\"bytes\":%lld,\"seed\":%llu,\"steps\":%d,"
+           "\"timings\":{\"encode\":%.2f,\"denoise\":%.2f,\"decode\":%.2f}}\n",
+           w, h, (long long)w * h * 4, (unsigned long long)seed, steps, tm[0], tm[1], tm[2]);
+    fwrite(rgba, 1, (size_t)w * h * 4, stdout);
+    putchar('\n');
+    fflush(stdout);
+}
+
+
+typedef struct { const char *id; int (*cancelled)(const char *id); int preview; } Progress;
+
+static void emit_progress(const Progress *pg, const char *stage, int step, int steps, double t0){
+    if (!pg || !pg->id) return;
+    printf("PROGRESS {\"id\":\""); json_escape_out(pg->id);
+    printf("\",\"stage\":\"%s\",\"step\":%d,\"steps\":%d,\"elapsed\":%.2f}\n", stage, step, steps, now_s() - t0);
+    fflush(stdout);
+}
+
+/* The last prompt's embeddings (512 x 3 x hidden floats), kept while the text encoder is resident: a new seed or size for the
+ * same prompt skips the encoder. */
+static struct { char *prompt; float *emb; } g_emb_cache;
+
+typedef struct { const Progress *pg; int steps; double t0, tprev; } StepLog;
+/* after each step: the log line, the PROGRESS frame, and a CANCEL that arrived meanwhile stops the loop (non-zero) */
+static int step_log(int i, const float *x, void *ud){
+    StepLog *s = (StepLog *)ud;
+    (void)x;
+    double now = now_s();
+    fprintf(stderr, "[flux2] step %d/%d  %.2f s\n", i + 1, s->steps, now - s->tprev);
+    s->tprev = now;
+    emit_progress(s->pg, "denoise", i + 1, s->steps, s->t0);
+    return s->pg && s->pg->cancelled && s->pg->cancelled(s->pg->id);
+}
+
+/* Text to picture: the prompt through the encoder (then freed unless it is resident, so the transformer has the memory),
+ * noise from the seed, the loop, the decode. rgba[width x height x 4]; tm = encode, denoise, decode seconds. 0, or 1 with msg
+ * (a cancelled request says so). pg: progress frames and cancellation, or NULL. */
 static int flux2_generate(Te *te, Dit *dit, Vae *vae, const char *model, const char *prompt, int width, int height,
-                          int steps, uint64_t seed, uint8_t *rgba, double tm[3], char *msg, size_t msgn){
+                          int steps, uint64_t seed, uint8_t *rgba, double tm[3], const Progress *pg, char *msg, size_t msgn){
     if (check_size(width, height, steps, msg, msgn)) return 1;
     double t0 = now_s();
-    int n_real; int *ids = te_encode_prompt(te, prompt, &n_real);
-    te_load(te, model);
-    float *emb = te_forward(te, ids, n_real);
-    free(ids);
-    if (!g_te_resident) te_unload(te);
+    emit_progress(pg, "encode", 0, steps, t0);
+    float *emb = NULL;
+    int own_emb = 1;
+    if (g_te_resident && g_emb_cache.prompt && g_emb_cache.emb && !strcmp(g_emb_cache.prompt, prompt)) {
+        emb = g_emb_cache.emb; own_emb = 0;
+    } else {
+        int n_real; int *ids = te_encode_prompt(te, prompt, &n_real);
+        te_load(te, model);
+        emb = te_forward(te, ids, n_real);
+        free(ids);
+        if (!g_te_resident) te_unload(te);
+        else {
+            free(g_emb_cache.prompt); free(g_emb_cache.emb);
+            g_emb_cache.prompt = strdup(prompt); g_emb_cache.emb = emb; own_emb = 0;
+        }
+    }
     tm[0] = now_s() - t0;
 
-    t0 = now_s();
+    double t1 = now_s();
     dit_load(dit, model);
     const int gh = height / 16, gw = width / 16, Ni = gh * gw, C = dit->in_ch, Nt = TE_SEQ;
-    if (dit->joint != TE_TAPS * te->hidden) { snprintf(msg, msgn, "the transformer wants %d-wide text rows, the encoder makes %d", dit->joint, TE_TAPS * te->hidden); free(emb); return 1; }
+    if (dit->joint != TE_TAPS * te->hidden) {
+        snprintf(msg, msgn, "the transformer wants %d-wide text rows, the encoder makes %d", dit->joint, TE_TAPS * te->hidden);
+        if (own_emb) free(emb);
+        return 1;
+    }
     float *lat = fmalloc((size_t)Ni * C), *x = fmalloc((size_t)Ni * C);
     randn(lat, (size_t)Ni * C, seed);
     for (int n = 0; n < Ni; n++) for (int c = 0; c < C; c++) x[(int64_t)n * C + c] = lat[(int64_t)c * Ni + n];
@@ -1539,17 +1706,67 @@ static int flux2_generate(Te *te, Dit *dit, Vae *vae, const char *model, const c
     for (int i = 0; i < Nt; i++) { tids[i * 4] = tids[i * 4 + 1] = tids[i * 4 + 2] = 0; tids[i * 4 + 3] = i; }
     flux2_img_ids(gh, gw, iids, 0);
     Sched sc; sched_make(&sc, Ni, steps);
-    flux2_denoise(dit, emb, Nt, tids, x, Ni, iids, NULL, 0, NULL, &sc, NULL, NULL);
-    free(emb); free(lat); free(tids); free(iids);
-    tm[1] = now_s() - t0;
+    StepLog sl = { pg, steps, t0, now_s() };
+    emit_progress(pg, "denoise", 0, steps, t0);
+    int stopped = flux2_denoise(dit, emb, Nt, tids, x, Ni, iids, NULL, 0, NULL, &sc, step_log, &sl);
+    if (own_emb) free(emb);
+    free(lat); free(tids); free(iids);
+    tm[1] = now_s() - t1;
+    if (stopped) { free(x); snprintf(msg, msgn, "cancelled"); return 1; }
 
-    t0 = now_s();
+    double t2 = now_s();
+    emit_progress(pg, "decode", steps, steps, t0);
     vae_load(vae, model);
     float *z = fmalloc((size_t)vae->latent_ch * 4 * Ni);
     flux2_unpatch(vae, x, gh, gw, z);
-    vae_decode(vae, z, 2 * gh, 2 * gw, rgba, NULL);
+    int rc = vae_decode(vae, z, 2 * gh, 2 * gw, rgba, NULL);
     free(z); free(x);
-    tm[2] = now_s() - t0;
+    tm[2] = now_s() - t2;
+    if (rc) { snprintf(msg, msgn, "VAE decode failed"); return 1; }
+    return 0;
+}
+
+/* ---- serve ------------------------------------------------------------------------------------ */
+
+/* The line protocol of the image engines (image_engine.py): READY {json} once the weights are loaded, then per request
+ * GEN {json} in; PROGRESS {json} frames, and IMAGE {json} + the RGBA bytes or ERROR {json} out. CANCEL {"id"} stops a request. */
+
+static int serve_loop(Te *te, Dit *dit, Vae *vae, const char *model, int dw, int dh, int dsteps){
+    printf("READY {\"model\":\"flux2-klein\",\"default_width\":%d,\"default_height\":%d,\"default_steps\":%d,"
+           "\"min_side\":%d,\"max_side\":%d,\"multiple\":16}\n", dw, dh, dsteps, FLUX2_MIN_SIDE, FLUX2_MAX_SIDE);
+    fflush(stdout);
+    char *line;
+    for (;;) {
+        if (g_later_n) {                              /* what came in during the last image */
+            line = g_later[0];
+            memmove(g_later, g_later + 1, sizeof g_later[0] * (size_t)--g_later_n);
+        } else if (!(line = read_line(1))) break;
+        if (!strncmp(line, "TOOLONG ", 8)) { send_error(line + 8, "request line too long"); free(line); continue; }
+        if (strncmp(line, "GEN ", 4)) { free(line); continue; }       /* CANCEL with nothing running, noise */
+        char *arena = NULL;
+        jval *j = json_parse(line + 4, &arena);
+        char id[128] = "?", msg[512] = "";
+        jval *v;
+        if (j && (v = json_get(j, "id")) && v->t == J_STR) snprintf(id, sizeof id, "%s", v->str);
+        const char *prompt = j && (v = json_get(j, "prompt")) && v->t == J_STR ? v->str : NULL;
+        int w = (int)jnum(j, "width", dw), h = (int)jnum(j, "height", dh), steps = (int)jnum(j, "steps", dsteps);
+        uint64_t seed = (uint64_t)jnum(j, "seed", (double)(time(NULL) & 0x7fffffff));
+        if (!j) send_error(id, "bad GEN line (not JSON)");
+        else if (!prompt || !*prompt) send_error(id, "empty prompt");
+        else if (json_get(j, "images")) send_error(id, "this build does not edit pictures yet");
+        else if (check_size(w, h, steps, msg, sizeof msg)) send_error(id, msg);
+        else {
+            g_cancel_pending = 0;
+            uint8_t *rgba = xmalloc((size_t)w * h * 4);
+            double tm[3];
+            Progress pg = { id, serve_cancelled, 0 };
+            if (flux2_generate(te, dit, vae, model, prompt, w, h, steps, seed, rgba, tm, &pg, msg, sizeof msg)) send_error(id, msg);
+            else send_image(id, w, h, seed, steps, tm, rgba);
+            free(rgba);
+        }
+        if (j) json_free(j);
+        free(arena); free(line);
+    }
     return 0;
 }
 
@@ -1569,18 +1786,21 @@ static void flux2_vk_report(void){
 static void usage(void){
     fprintf(stderr,
         "usage: flux2 --model DIR --prompt TEXT [--width 1024] [--height 1024] [--steps 4] [--seed N] --out FILE.png\n"
+        "       flux2 --model DIR --serve        line protocol: READY, then GEN {json} in, PROGRESS/IMAGE/ERROR out\n"
         "       flux2 --model DIR --ref REFDIR   compare every stage with a reference dump (tools/flux2_ref.py)\n"
-        "       (serving and editing with reference pictures are not built yet)\n"
+        "       (editing with reference pictures is not built yet)\n"
         "env:   COLI_IMG_BITS=8|16|32 weight storage (default 8: int8 rows)\n"
         "       COLI_IMG_ACT8=0  f32 activations in the DiT (default where VNNI exists: int8)\n"
-        "       COLI_IMG_LOAD_THREADS=n  layers loaded at once (default 4)\n");
+        "       COLI_IMG_TE=resident|stage  keep the text encoder loaded between prompts (serve default: resident)\n"
+        "       COLI_IMG_LOAD_THREADS=n  layers loaded at once (default 4)\n"
+        "       FLUX2_ATTN=coop  the attention on the matrix units (COLI_VULKAN builds)\n");
 }
 
 int main(int argc, char **argv){
     coli_serve_binary_mode();
     const char *model = NULL, *ref = NULL, *prompt = NULL, *out = NULL;
     int width = 1024, height = 1024, steps = 4;
-    uint64_t seed = 42; int seed_set = 0, repeat = 1;
+    uint64_t seed = 42; int seed_set = 0, repeat = 1, serve = 0;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
         if (!strcmp(a, "--model") && v) { model = v; i++; }
@@ -1592,6 +1812,7 @@ int main(int argc, char **argv){
         else if (!strcmp(a, "--steps") && v) { steps = atoi(v); i++; }
         else if (!strcmp(a, "--seed") && v) { seed = strtoull(v, NULL, 10); seed_set = 1; i++; }
         else if (!strcmp(a, "--repeat") && v) { repeat = atoi(v); i++; }
+        else if (!strcmp(a, "--serve")) serve = 1;
         else if (!strcmp(a, "--threads") && v) {
 #ifdef _OPENMP
             omp_set_num_threads(atoi(v));
@@ -1600,7 +1821,7 @@ int main(int argc, char **argv){
         }
         else { usage(); return 2; }
     }
-    if (!model || (!ref && (!prompt || !out))) { usage(); return 2; }
+    if (!model || (!ref && !serve && (!prompt || !out))) { usage(); return 2; }
     const char *b = getenv("COLI_IMG_BITS");
     if (b && *b) { g_bits = atoi(b); if (g_bits != 8 && g_bits != 16 && g_bits != 32) { usage(); return 2; } }
     const char *a8 = getenv("COLI_IMG_ACT8");
@@ -1614,6 +1835,18 @@ int main(int argc, char **argv){
     if (!seed_set) seed = (uint64_t)time(NULL);
     static Te te; static Dit dit; static Vae vae;
     te_config(&te, model); te_tokenizer(&te, model); dit_config(&dit, model); vae_config(&vae, model);
+    if (dit.joint != TE_TAPS * te.hidden) { fprintf(stderr, "[flux2] the transformer wants %d-wide text rows, the encoder makes %d\n", dit.joint, TE_TAPS * te.hidden); return 1; }
+    if (vae.latent_ch * 4 != dit.in_ch) { fprintf(stderr, "[flux2] the VAE has %d latent channels (x4 = %d), the transformer %d\n", vae.latent_ch, vae.latent_ch * 4, dit.in_ch); return 1; }
+    if (serve) {
+        const char *te_env = getenv("COLI_IMG_TE");
+        g_te_resident = !(te_env && !strcmp(te_env, "stage"));
+        if (g_te_resident) te_load(&te, model);
+        dit_load(&dit, model);
+        vae_load(&vae, model);
+        int rc = serve_loop(&te, &dit, &vae, model, width, height, steps);
+        flux2_vk_report();
+        return rc;
+    }
     char msg[512];
     if (check_size(width, height, steps, msg, sizeof msg)) { fprintf(stderr, "%s\n", msg); return 2; }
     uint8_t *rgba = xmalloc((size_t)width * height * 4);
@@ -1621,7 +1854,7 @@ int main(int argc, char **argv){
     const char *te_env = getenv("COLI_IMG_TE");
     g_te_resident = repeat > 1 || (te_env && !strcmp(te_env, "resident"));
     for (int r = 0; r < repeat; r++) {     /* --repeat N: the same picture again, to time a warm engine */
-        if (flux2_generate(&te, &dit, &vae, model, prompt, width, height, steps, seed + (uint64_t)r, rgba, tm, msg, sizeof msg)) {
+        if (flux2_generate(&te, &dit, &vae, model, prompt, width, height, steps, seed + (uint64_t)r, rgba, tm, NULL, msg, sizeof msg)) {
             fprintf(stderr, "[flux2] %s\n", msg); return 1;
         }
         if (write_png(out, rgba, width, height)) { fprintf(stderr, "[flux2] cannot write %s\n", out); return 1; }
