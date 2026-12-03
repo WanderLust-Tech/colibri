@@ -199,10 +199,14 @@ Qwen3-Coder licences were not checked here.
   ComfyUI gives Qwen-Image 2.1 the Wan 2.1 latent format, so a part of our VAE work is a start, but a video VAE works on
   many frames and the transformer and the umT5 text encoder are new. Video on the CPU or a shared card will be slow:
   measure a step before committing.
-- [x] **D3. Flux. Decided against, 2026-12-02.** Z-Image-Turbo (D1) is better for what we do, so a second
-  text-to-image family would cost a multi-day port and more weights on disk for no better pictures. Not
-  built, and the model loader still refuses a `FluxPipeline` folder with an "unknown family" error. Licences, if this is
-  ever reopened: Flux.1 schnell Apache-2.0, Flux.1 dev non-commercial, Flux.2 reported two ways.
+- [ ] **D3. Flux.2 klein 9B (in progress, started 2026-12-03).** Decided against on 2026-12-02 and reopened the next
+  day: the user wants Flux. Chosen model: FLUX.2 [klein] 9B (`black-forest-labs/FLUX.2-klein-9B`, pipeline
+  `Flux2KleinPipeline`): a 9B rectified-flow transformer, an 8B Qwen3 text embedder, 4 steps at guidance 1.0, text to
+  picture and single- or multi-reference editing in one model (the reference pictures Z-Image cannot take). bf16, about
+  29 GB resident on a card. Licence: FLUX Non-Commercial (fine for personal use), and the download is gated: it needs a
+  Hugging Face login that has accepted the licence. The 4B (`FLUX.2-klein-4B`, Apache-2.0, not gated) is the same family
+  and is the fixture to develop against first. Not yet confirmed: the VAE, the 4B's text encoder, the file sizes.
+  Flux.1 schnell (12B, CLIP + T5, text only, gated) is not planned.
 - [ ] **D4. Other image families:** Stable Diffusion 3.5 (community licence, free below a revenue limit), HiDream, Chroma,
   Kandinsky 5, HunyuanImage 2.1. Not looked at; only if D1 goes well.
 - [ ] **D5. Other video families:** LTX-Video (community licence with a revenue tier), HunyuanVideo (Tencent's community
