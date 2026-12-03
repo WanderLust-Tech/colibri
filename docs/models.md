@@ -126,10 +126,10 @@ allow for all of the big families is 1,048,576 (Qwen3.8: 262144) with a default 
 |---|---|---|---|---|---|---|---|---|
 | Qwen-Image-2.1 | text to picture; edit up to 4 pictures with an instruction | each side a multiple of 32, 256 to 2048; default 768x512; edit references 384 to 1024 (default 768), at most 4 megapixels | default 8 | 33 GB | 12 / 18 GB | Vulkan (15.7 times the CPU's denoise here) | Qwen Research Licence, **non-commercial** | [qwen-image.md](qwen-image.md) |
 | Z-Image-Turbo | text to picture only (no editing) | each side a multiple of 16, 256 to 2048; default 768x768 | 1 to 200, default 8 (distilled for 8) | 33 GB | 10 / 14 GB | Vulkan | Apache-2.0 | [zimage.md](zimage.md) |
-| FLUX.2 klein 9B and 4B | text to picture (editing with reference pictures is being built) | each side a multiple of 16, 256 to 2048; default 1024x1024 | 1 to 200, default 4 (distilled for 4) | 35 GB (4B: 16 GB) | 16 / 24 GB (4B: 8 / 12 GB) | Vulkan | 9B: FLUX Non-Commercial, gated on Hugging Face; 4B: Apache-2.0 | [flux2.md](flux2.md) |
+| FLUX.2 klein 9B and 4B | text to picture; edit up to 4 pictures with an instruction | each side a multiple of 16, 256 to 2048; default 1024x1024 (an edit's: the first picture's); edit references 256 to 1024 (default 768) | 1 to 200, default 4 (distilled for 4) | 35 GB (4B: 16 GB) | 16 / 24 GB (4B: 8 / 12 GB) | Vulkan | 9B: FLUX Non-Commercial, gated on Hugging Face; 4B: Apache-2.0 | [flux2.md](flux2.md) |
 
 All read the official diffusers checkpoint and quantize to int8 while loading (no conversion). Z-Image is the lighter one and the one with an
-open licence; FLUX.2 klein is the newest, and the 9B needs a Hugging Face login that has accepted its terms. Reached by `POST /v1/images/generations` (and `/v1/images/edits` for Qwen-Image), `coli run`, `coli chat` and the dashboard.
+open licence; FLUX.2 klein is the newest, and the 9B needs a Hugging Face login that has accepted its terms. Reached by `POST /v1/images/generations` (and `/v1/images/edits` for Qwen-Image and FLUX.2 klein), `coli run`, `coli chat` and the dashboard.
 Every finished picture is kept in `~/colibri-images`.
 
 ## 5. Music

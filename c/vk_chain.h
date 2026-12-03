@@ -930,6 +930,13 @@ int vkc_gnorm(VkcBuf *x, VkcBuf *y, VkcBuf *st, VkcBuf *w, const VkcGn *p);
 size_t vkc_gnorm_stats_floats(int HW, int G);
 int vkc_gnorm_ready(void);
 
+/* chain_vae_s2.comp: the taps of FLUX.2's VAE encoder's stride-2 convolutions (3x3, no padding but one zero row and column
+ * at the bottom and right), maps channel-last [H][W][C]: the taps of output rows y0.. of the H/2 x W = Wo*2 map as
+ * 9*C floats a pixel at o_off, ordered [kx][ky][c] like vkc_vae's mode 0 (n = pixels x 9C). Made on first use. */
+typedef struct { int C, H, W, Wo, y0, n, x_off, o_off; } VkcVaeS2;
+int vkc_vae_s2(VkcBuf *x, VkcBuf *o, const VkcVaeS2 *p);
+int vkc_vae_s2_ready(void);
+
 /* counters, for the engines' [VK] lines */
 typedef struct {
     unsigned long long frames, waits, ops, matmuls, gemms, barriers, bytes_up, bytes_down;

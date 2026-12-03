@@ -49,7 +49,7 @@ the clone that serves port 8000):
 | Dashboard: Runs on and Turn off/on per model | `7ae38131` | yes | yes | yes (2026-11-10): `web/dist` rebuilt in the live clone |
 | `context_length` on the model card | `26af52c9` | yes | yes | yes (2026-11-10): `gemma4.exe` and `qwen36.exe` relinked, router restarted |
 | Z-Image-Turbo (text to picture) | `feat/zimage` | yes (`6a506de9`) | yes | yes (2026-11-18), 2.21 |
-| FLUX.2 klein 9B and 4B (text to picture; editing not yet) | local main (2026-12-03) | no | yes | no, 2.45 |
+| FLUX.2 klein 9B and 4B (text to picture and editing with reference pictures) | local main (2026-12-03) | no | yes | text to picture yes (2026-12-03); editing no, 2.45 |
 | Installing and removing models while it runs (`coli model install`, router API, dashboard) | `feat/model-installer` | yes (`6b0e6432`) | yes | yes (2026-11-19), 2.22 |
 | Embeddings, `/v1/embeddings` (Qwen3-Embedding) | `feat/embeddings` | yes (`a6a2407a`) | yes | yes (2026-11-20), 2.23 |
 | Reranking, `/v1/rerank` (Qwen3-Reranker); shared start; `coli embed` and `coli rerank` | `feat/reranker`, `feat/rerank-prefix` | yes (`ea3f4bda`, `f29d170c`) | yes | yes (2026-11-20), 2.24, 2.25 |
@@ -1002,8 +1002,17 @@ reading ran at 87 tok/s. The Qwen engine had put its experts into the same frame
   with `colibri-model-id.txt`, the repository's single-file copy and gallery are not downloaded), `coli run`, `coli plan` (the encoder's
   unread layers are not counted), the gateway and the dashboard through the generic image route. Nothing in the dashboard or the VS Code
   extension needed to change; the dashboard still sends its own 8 steps, twice what the distilled klein needs.
-- Open: editing with reference pictures (the VAE encoder and the reference tokens), a flash-attention kernel (the attention is 80% of the
-  device time), the sanitizer job has not been run (no sanitizers on this Windows toolchain).
+- **Editing with reference pictures** (local main, 2026-12-03, after the deploy above): `POST /v1/images/edits` on a klein model, up to 4
+  pictures. The VAE encoder (`vae_encode`, on the card too: `fve_encode` in `flux2_vae_vk.h` with a new tap shader for the stride-2
+  convolutions, `shaders/chain_vae_s2.comp`, additive, beside `chain_vae.comp` which is untouched), the pipeline's resize, crop and
+  normalisation (`ref_prepare`: held to the pipeline's output exactly), reference tokens and ids, and `dit_forward_rows` predicting only
+  the picture's own rows. Held to diffusers on the tiny fixture (encoder 6e-7, the editing loop 3e-6, the engine's real sampler, the
+  preparation exactly) with 26 mutations all caught; the oracle now also checks the engine's own `flux2_sample`. The output takes the first
+  picture's size, as the pipeline does (Qwen-Image's takes the last). `ref_resolution` 256 to 1024, default 768: at 1024, the pipeline's
+  own rule, a 1024 x 1024 edit takes about 80 s on the 4B because the attention grows with the square of the sequence. See
+  [flux2.md](flux2.md#editing-f6).
+- Open: a flash-attention kernel (the attention is 80 to 90% of the device time, and what makes a full-size edit slow), the sanitizer job
+  has not been run (no sanitizers on this Windows toolchain), the dashboard still sends 8 steps.
 
 ### 2.44 The engine side of upstream, merged (branch `merge-upstream`, 2026-11-25; merged, pushed (`9d5b43e3`) and live)
 

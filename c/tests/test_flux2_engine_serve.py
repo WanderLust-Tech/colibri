@@ -39,7 +39,9 @@ class RealEngineServe(unittest.TestCase):
         info = self.engine.info
         self.assertEqual(info["model"], "flux2-klein")
         self.assertEqual((info["multiple"], info["min_side"], info["max_side"]), (16, 256, 2048))
-        self.assertFalse(self.engine.can_edit)
+        self.assertTrue(self.engine.can_edit)
+        self.assertEqual(info["max_edit_images"], image_engine.MAX_EDIT_IMAGES)
+        self.assertEqual(info["ref_resolution"], {"default": 768, "min": 256, "max": 1024})
 
     def test_image_frame_and_determinism(self):
         first = self.generate(7)
@@ -95,9 +97,89 @@ class RealEngineServe(unittest.TestCase):
                 self.assertEqual(kind, "IMAGE", body)
                 break
 
-    def test_a_picture_to_edit_is_refused(self):
-        self.engine._send("GEN", {"id": "edit", "prompt": "x", "images": [{"width": 4, "height": 4, "data": "AAAA"}]})
-        self.assertRegex(self._final("edit"), "does not edit")
+    # -- editing ------------------------------------------------------------
+    @staticmethod
+    def picture(width, height, phase=0):
+        """A smooth RGBA gradient with a clear corner, as the {"width","height","rgba"} an edit takes."""
+        px = bytearray(width * height * 4)
+        for y in range(height):
+            for x in range(width):
+                i = (y * width + x) * 4
+                px[i:i + 4] = bytes(((x * 255 // width + phase) & 255, (y * 255 // height + 2 * phase) & 255,
+                                     (x + y + phase) * 255 // (width + height) & 255,
+                                     0 if x < width // 4 and y < height // 4 else 255))
+        return {"width": width, "height": height, "rgba": bytes(px)}
+
+    def edit(self, seed, pictures, width=None, height=None, **kw):
+        return self.engine.generate("make it purple", width, height, 2, seed, images=pictures, **kw)
+
+    def test_edit_frame_determinism_and_inputs(self):
+        pic = self.picture(256, 256)
+        first = self.edit(7, [pic])
+        # no size: the first picture's, cut to a multiple of 16 (here 256 x 256 already)
+        self.assertEqual((first["width"], first["height"], first["channels"]), (256, 256, 4))
+        self.assertEqual(len(first["rgba"]), 256 * 256 * 4)
+        self.assertEqual(self.edit(7, [pic])["rgba"], first["rgba"], "same seed and picture, different bytes")
+        self.assertNotEqual(self.edit(8, [pic])["rgba"], first["rgba"], "the seed changed nothing")
+        self.assertNotEqual(self.edit(7, [self.picture(256, 256, phase=90)])["rgba"], first["rgba"],
+                            "the picture changed nothing")
+        # an edit is not a plain generation, and a plain one still works afterwards
+        self.assertNotEqual(self.generate(7)["rgba"], first["rgba"])
+        self.assertEqual(len(self.generate(7)["rgba"]), 256 * 256 * 4)
+
+    def test_edit_size_follows_the_first_picture(self):
+        # Flux2KleinPipeline takes `height = height or image_height` in a loop: the first picture sets the size
+        got = self.edit(3, [self.picture(272, 256), self.picture(256, 320, 40)])
+        self.assertEqual((got["width"], got["height"]), (272, 256))
+        cut = self.edit(3, [self.picture(283, 301)])            # 283 x 301: each side cut to a multiple of 16
+        self.assertEqual((cut["width"], cut["height"]), (272, 288))
+
+    def test_edit_two_pictures_and_a_given_size(self):
+        got = self.edit(3, [self.picture(200, 300), self.picture(300, 200, 40)], width=320, height=256)
+        self.assertEqual((got["width"], got["height"]), (320, 256))
+        self.assertEqual(len(got["rgba"]), 320 * 256 * 4)
+
+    def test_ref_resolution_changes_the_references(self):
+        pic = self.picture(512, 512)
+        full = self.edit(4, [pic], 256, 256)
+        small = self.edit(4, [pic], 256, 256, ref_resolution=256)
+        self.assertNotEqual(full["rgba"], small["rgba"], "ref_resolution changed nothing")
+
+    def test_edit_refusals_keep_the_engine(self):
+        import base64
+        good = base64.b64encode(self.picture(64, 64)["rgba"]).decode()
+
+        def refused(images, extra=None, pattern=None):
+            self.engine._send("GEN", {"id": "bad", "prompt": "x", "steps": 2, "width": 256, "height": 256,
+                                      "images": images, **(extra or {})})
+            message = self._final("bad")
+            if pattern:
+                self.assertRegex(message, pattern)
+
+        refused([{"width": 64, "height": 64, "data": good[:-4]}], pattern="does not decode")      # short
+        refused([{"width": 64, "height": 64, "data": "not base64!"}], pattern="does not decode")
+        refused([{"width": 65, "height": 64, "data": good}], pattern="does not decode")           # wrong size
+        refused([{"width": 0, "height": 64, "data": good}], pattern="needs width and height")
+        refused([{"width": 64, "height": 64}], pattern="needs width and height")
+        refused([], pattern="1 to 4")
+        refused([{"width": 64, "height": 64, "data": good}] * 5, pattern="1 to 4")
+        refused([{"width": 64, "height": 64, "data": good}], {"ref_resolution": 100}, pattern="ref_resolution")
+        refused([{"width": 64, "height": 64, "data": good}], {"ref_resolution": 2048}, pattern="ref_resolution")
+        refused([{"width": 64, "height": 64, "data": good}], {"width": 300, "height": 256}, pattern="multiple of 16")
+        refused([{"width": 4096, "height": 8, "data": good}], pattern="needs width and height|does not decode")
+        small = base64.b64encode(self.picture(48, 64)["rgba"]).decode()
+        refused([{"width": 48, "height": 64, "data": small}], pattern="picture 1.*at least 64")
+        thin = base64.b64encode(self.picture(1000, 100)["rgba"]).decode()      # 10:1, the pipeline refuses over 8:1
+        refused([{"width": 1000, "height": 100, "data": thin}], pattern="picture 1.*times the shorter")
+        self.assertEqual(len(self.generate(9)["rgba"]), 256 * 256 * 4)
+
+    def test_too_many_reference_tokens_is_refused(self):
+        # four pictures worked at 1024 x 1024 make 4 x 4096 tokens: past the engine's limit before any work is done
+        import base64
+        big = base64.b64encode(bytes(1024 * 1024 * 4)).decode()
+        self.engine._send("GEN", {"id": "rows", "prompt": "x", "steps": 2, "width": 256, "height": 256, "ref_resolution": 1024,
+                                  "images": [{"width": 1024, "height": 1024, "data": big}] * 4})
+        self.assertRegex(self._final("rows"), "image tokens")
         self.assertEqual(len(self.generate(9)["rgba"]), 256 * 256 * 4)
 
     def _final(self, rid):

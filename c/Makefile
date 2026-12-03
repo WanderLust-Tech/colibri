@@ -845,6 +845,8 @@ VK_SPV   += shaders/chain_vae.spv
 VK_SPV   += shaders/chain_codec.spv
 # FLUX.2's VAE decoder: GroupNorm of a channel-last map (made on first use; flux2_vae_vk.h)
 VK_SPV   += shaders/chain_gn.spv
+# FLUX.2's VAE encoder (editing): the taps of a stride-2 convolution (made on first use; flux2_vae_vk.h)
+VK_SPV   += shaders/chain_vae_s2.spv
 endif
 
 # Optional AMD XDNA2 (Ryzen AI NPU) lane, Windows. Same opt-in shape as VK=1:

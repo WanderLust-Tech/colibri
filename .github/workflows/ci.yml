@@ -1562,7 +1562,7 @@ jobs:
           grep -q "all stages within tolerance" zimage-san.log
 
   flux2-tiny-check:
-    name: FLUX.2 klein tiny oracle (text encoder, transformer, schedule, VAE vs diffusers)
+    name: FLUX.2 klein tiny oracle (text encoder, transformer, schedule, VAE, editing vs diffusers)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -1579,8 +1579,9 @@ jobs:
           # A tiny random pipeline in the real checkpoint's layout (a 30-layer text encoder read at layers 9, 18 and 27, a transformer
           # with 64-wide timesteps and an 8-channel VAE, so a hard-coded 4096, 128 or 256 shows) and its float32 reference. With
           # COLI_IMG_BITS=16 the engine computes on exactly those weights, so each stage must match to summation order; the
-          # engine exits non-zero on a mismatch.
-          python3 tools/make_flux2_tiny.py flux2_tiny
+          # engine exits non-zero on a mismatch. --refs 2 adds the editing stages: two reference pictures through the VAE encoder,
+          # the loop with their tokens, and pictures of other sizes through the resize, crop and normalisation.
+          python3 tools/make_flux2_tiny.py flux2_tiny --refs 2
           make flux2
           COLI_IMG_BITS=16 COLI_IMG_ACT8=0 ./flux2 --model flux2_tiny --ref flux2_tiny/ref
       - name: The shipping defaults (int8 weights) end to end, and the serve protocol

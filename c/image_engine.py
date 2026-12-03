@@ -586,7 +586,7 @@ def image_request(body, info, edit=False):
     else:
         if edit and (width is None or height is None):
             raise ImageRequestError("Give both `width` and `height`, or neither: the size then "
-                                    "follows the last picture.", "width" if width is None else "height")
+                                    "follows the pictures (the last one's for Qwen-Image, the first one's for FLUX.2 klein).", "width" if width is None else "height")
         width = info["default_width"] if width is None else width
         height = info["default_height"] if height is None else height
         problem = check_size(width, height, info)

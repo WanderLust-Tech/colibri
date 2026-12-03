@@ -20,11 +20,14 @@
 
 static struct {
     int ok, failed;
-    VkcBuf *prm;                       /* the convs' biases, then every norm's gamma and beta */
+    VkcBuf *prm;                       /* the decoder's convs' biases, then every norm's gamma and beta */
+    VkcBuf *eprm;                      /* the same for the encoder (editing), made when the first picture is encoded */
+    VkcBuf *cur;                       /* whichever of the two the run in progress reads (fvv_bias, fvv_gn) */
+    int eok, efailed;
     VkcBuf *q;                         /* a band's taps */
     VkcBuf *st;                        /* GroupNorm's statistics */
     size_t st_floats;
-    unsigned long long decodes;
+    unsigned long long decodes, encodes;
 } g_fvv;
 
 static void fvv_off(const char *why) {
@@ -83,7 +86,7 @@ static int fvv_setup(Vae *v) {
 
 static int fvv_bias(VkcBuf *y, size_t yo, int rows, const Conv *c) {
     VkcEncBias b = {1, rows * c->cout, c->cout, (int)yo, c->cout, c->bo, 0};
-    return vkc_enc_bias(y, g_fvv.prm, &b);
+    return vkc_enc_bias(y, g_fvv.cur, &b);
 }
 /* y = SiLU(GroupNorm(x)) over an HW-pixel map of C channels */
 static int fvv_gn(const Vae *v, VkcBuf *x, VkcBuf *y, int HW, int C, const GNorm *g, int act) {
@@ -93,7 +96,7 @@ static int fvv_gn(const Vae *v, VkcBuf *x, VkcBuf *y, int HW, int C, const GNorm
         g_fvv.st_floats = need;
     }
     VkcGn p = {HW, C, v->groups, 0, 0, g->wo, act, v->eps};
-    return vkc_gnorm(x, y, g_fvv.st, g_fvv.prm, &p);
+    return vkc_gnorm(x, y, g_fvv.st, g_fvv.cur, &p);
 }
 /* y = conv3x3(x) + bias over an Ho x Wo map (x H x W, upsampled 2x first with up), in bands of output rows; a submission a band */
 static int fvv_conv3(const Conv *c, VkcBuf *x, int H, int W, int up, VkcBuf *y) {
@@ -138,6 +141,7 @@ static VkcBuf *fvv_resnet(const Vae *v, const VRes *r, VkcBuf *x, int H, int W) 
 static int fvv_decode(Vae *v, const float *z, int gh, int gw, uint8_t *rgba, float *rgb_f) {
     if (g_fvv.failed || vkc_lost() || !vkc_vae_ready() || !vkc_gnorm_ready() || !vkc_enc_ready() || !z) return -1;
     if (!g_fvv.ok && !fvv_setup(v)) return -1;
+    g_fvv.cur = g_fvv.prm;
     const int LC = v->latent_ch;
     int H = gh, W = gw;
     size_t HW = (size_t)H * W;
@@ -213,5 +217,150 @@ static int fvv_decode(Vae *v, const float *z, int gh, int gw, uint8_t *rgba, flo
         return -1;
     }
     g_fvv.decodes++;
+    return 0;
+}
+
+/* ---- the encoder (editing): a reference picture into its tokens ----------------------------------------------------------
+ * The same blocks the decoder uses, walked the other way: conv_in on the picture, four down blocks of two residual blocks (a
+ * stride-2 convolution after the first three), the mid block with its attention on the CPU, GroupNorm + SiLU, conv_out and the
+ * 1x1 quant_conv. The stride-2 convolution is chain_vae_s2.comp's taps and one GEMM. The moments come down and the CPU
+ * patches, normalises and packs them (vae_tokens), as the CPU encoder does. */
+static void fve_off(const char *why) {
+    if (!g_fvv.efailed) fprintf(stderr, "[VK] flux2 vae: %s; pictures are encoded on the CPU\n", why);
+    g_fvv.efailed = 1;
+}
+
+/* every conv the device runs for an encode, in the order their biases are laid out */
+static int fve_convs(Vae *v, Conv **cv) {
+    int n = 0;
+    cv[n++] = &v->ein;
+    for (int b = 0; b < 4; b++) {
+        for (int r = 0; r < 2; r++) {
+            VRes *rs = &v->edown[b][r];
+            cv[n++] = &rs->c1; cv[n++] = &rs->c2;
+            if (rs->has_sc) cv[n++] = &rs->sc;
+        }
+        if (b < 3) cv[n++] = &v->edc[b];
+    }
+    for (int m = 0; m < 2; m++) { cv[n++] = &v->emid[m].c1; cv[n++] = &v->emid[m].c2; }
+    cv[n++] = &v->eout;
+    if (v->has_q) cv[n++] = &v->equant;
+    return n;
+}
+static int fve_setup(Vae *v) {
+    Conv *cv[40];
+    int nc = fve_convs(v, cv);
+    struct { GNorm *g; int C; } nm[24]; int nn = 0;
+    for (int b = 0; b < 4; b++)
+        for (int r = 0; r < 2; r++) {
+            nm[nn].g = &v->edown[b][r].n1; nm[nn++].C = v->edown[b][r].cin;
+            nm[nn].g = &v->edown[b][r].n2; nm[nn++].C = v->edown[b][r].cout;
+        }
+    for (int m = 0; m < 2; m++) { nm[nn].g = &v->emid[m].n1; nm[nn++].C = v->emid[m].cin; nm[nn].g = &v->emid[m].n2; nm[nn++].C = v->emid[m].cout; }
+    nm[nn].g = &v->enorm; nm[nn++].C = v->ch[0];
+    size_t n = 0;
+    for (int k = 0; k < nc; k++) { cv[k]->bo = (int)n; n += cv[k]->cout; }
+    for (int k = 0; k < nn; k++) { nm[k].g->wo = (int)n; n += 2 * (size_t)nm[k].C; }
+    float *a = malloc(n * sizeof(float));
+    if (!a) return 0;
+    for (int k = 0; k < nc; k++) memcpy(a + cv[k]->bo, cv[k]->b, (size_t)cv[k]->cout * sizeof(float));
+    for (int k = 0; k < nn; k++) {
+        memcpy(a + nm[k].g->wo, nm[k].g->g, (size_t)nm[k].C * sizeof(float));
+        memcpy(a + nm[k].g->wo + nm[k].C, nm[k].g->b, (size_t)nm[k].C * sizeof(float));
+    }
+    g_fvv.eprm = vkc_buf(n * sizeof(float), VKC_DEV);
+    int ok = g_fvv.eprm && vkc_begin() && vkc_write(g_fvv.eprm, 0, a, n * sizeof(float)) && vkc_submit(1);
+    free(a);
+    for (int k = 0; ok && k < nc; k++)
+        ok = coli_vk_tensor_ensure((ColiVkTensor **)&cv[k]->vk, cv[k]->w, NULL, 10, cv[k]->cin * cv[k]->k * cv[k]->k,
+                                   cv[k]->cout, 0);
+    if (!ok) { fve_off(vkc_lost() ? "the device was lost" : "the device refused the encoder's weights"); return 0; }
+    g_fvv.eok = 1;
+    return 1;
+}
+
+/* y = the stride-2 convolution of x (H x W) over the (H/2) x (W/2) map, in bands of output rows */
+static int fve_down(const Conv *c, VkcBuf *x, int H, int W, VkcBuf *y) {
+    int C = c->cin, Co = c->cout, Ho = H / 2, Wo = W / 2;
+    size_t per_row = (size_t)Wo * 9 * C;
+    int band = (int)(FVV_TAPS / per_row);
+    if (band > 65535 / Wo) band = 65535 / Wo;
+    if (band < 1) band = 1;
+    if (band > Ho) band = Ho;
+    if (!vkc_reserve(&g_fvv.q, (size_t)band * per_row * sizeof(float), VKC_DEV)) return 0;
+    int ok = 1;
+    for (int y0 = 0; ok && y0 < Ho; y0 += band) {
+        int nb = Ho - y0 < band ? Ho - y0 : band;
+        VkcVaeS2 p = {C, H, W, Wo, y0, (int)((size_t)nb * per_row), 0, 0};
+        ok = vkc_vae_s2(x, g_fvv.q, &p) &&
+             vkc_matmul((ColiVkTensor *)c->vk, g_fvv.q, 0, y, (size_t)y0 * Wo * Co, nb * Wo) &&
+             fvv_bias(y, (size_t)y0 * Wo * Co, nb * Wo, c) && vkc_submit(0) && vkc_begin();
+    }
+    return ok;
+}
+
+/* one residual block run in place of *x (freed when it succeeds) */
+static int fve_res(const Vae *v, const VRes *r, VkcBuf **x, int H, int W) {
+    VkcBuf *nx = fvv_resnet(v, r, *x, H, W);
+    if (!nx) return 0;
+    vkc_free(*x); *x = nx;
+    return 1;
+}
+
+/* vae_encode on the device: 0, or -1 (nothing written; the CPU encodes) */
+static int fve_encode(Vae *v, const float *rgb, int H, int W, float *tok) {
+    if (g_fvv.efailed || vkc_lost() || !vkc_vae_ready() || !vkc_vae_s2_ready() || !vkc_gnorm_ready() || !vkc_enc_ready() ||
+        !v->eloaded || !rgb) return -1;
+    if (!g_fvv.eok && !fve_setup(v)) return -1;
+    g_fvv.cur = g_fvv.eprm;
+    const int L = v->latent_ch, ce[4] = { v->ch[3], v->ch[2], v->ch[1], v->ch[0] };
+    int h = H, w = W;
+    size_t HW = (size_t)h * w;
+    VkcBuf *in = fvv_map(HW * 3), *x = fvv_map(HW * ce[0]), *pre = NULL, *o = NULL, *q = NULL, *od = NULL;
+    int ok = in && x && vkc_begin() && vkc_write(in, 0, rgb, HW * 3 * sizeof(float)) && fvv_conv3(&v->ein, in, h, w, 0, x);
+    vkc_free(in);
+    for (int b = 0; ok && b < 4; b++) {
+        for (int r = 0; ok && r < 2; r++) ok = fve_res(v, &v->edown[b][r], &x, h, w);
+        if (ok && b < 3) {
+            VkcBuf *y = fvv_map((HW / 4) * ce[b]);
+            ok = y && fve_down(&v->edc[b], x, h, w, y);
+            vkc_free(x);
+            x = y;
+            h /= 2; w /= 2; HW = (size_t)h * w;
+        }
+    }
+    ok = ok && fve_res(v, &v->emid[0], &x, h, w);
+    {                                                    /* the attention on the CPU, as the decoder's */
+        size_t mid = HW * ce[3];
+        float *host = ok ? fmalloc(mid) : NULL;
+        float *t1 = ok ? fmalloc(mid) : NULL, *t2 = ok ? fmalloc(mid) : NULL, *t3 = ok ? fmalloc(mid) : NULL, *t4 = ok ? fmalloc(mid) : NULL;
+        ok = ok && vkc_submit(1) && vkc_read(x, 0, host, mid * sizeof(float));
+        if (ok) {
+            vattn_fwd(v, &v->eatt, host, h, w, t1, t2, t3, t4);
+            ok = vkc_begin() && vkc_write(x, 0, host, mid * sizeof(float));
+        }
+        free(host); free(t1); free(t2); free(t3); free(t4);
+    }
+    ok = ok && fve_res(v, &v->emid[1], &x, h, w);
+    ok = ok && (pre = fvv_map(HW * ce[3])) && (o = fvv_map(HW * 2 * L)) && fvv_gn(v, x, pre, (int)HW, ce[3], &v->enorm, 1) &&
+         fvv_conv3(&v->eout, pre, h, w, 0, o);
+    VkcBuf *fin = o;
+    if (ok && v->has_q) {
+        ok = (q = fvv_map(HW * 2 * L)) != NULL;
+        for (size_t p0 = 0; ok && p0 < HW; p0 += 32768) {
+            int np = HW - p0 < 32768 ? (int)(HW - p0) : 32768;
+            ok = vkc_matmul((ColiVkTensor *)v->equant.vk, o, p0 * 2 * L, q, p0 * 2 * L, np) && fvv_bias(q, p0 * 2 * L, np, &v->equant);
+        }
+        fin = q;
+    }
+    ok = ok && (od = vkc_buf(HW * 2 * L * sizeof(float), VKC_DOWN)) && vkc_copy(od, 0, fin, 0, HW * 2 * L) && vkc_submit(1);
+    if (ok) vae_tokens(v, (const float *)vkc_ptr(od), h, w, tok);
+    vkc_free(pre); vkc_free(o); vkc_free(q); vkc_free(od); vkc_free(x);
+    if (!ok) {
+        if (vkc_lost()) fve_off("the device was lost");
+        else fve_off("a step of the encode failed (the device's memory, or a shape its ops do not take)");
+        return -1;
+    }
+    g_fvv.encodes++;
     return 0;
 }

@@ -1,4 +1,4 @@
-/* flux2.c -- FLUX.2 [klein] (4B and 9B) text-to-image and editing in pure C.   (work in progress, see docs/flux2.md)
+/* flux2.c -- FLUX.2 [klein] (4B and 9B) text-to-image and editing with reference pictures in pure C.   (see docs/flux2.md)
  *
  * The checkpoint is a diffusers directory (black-forest-labs/FLUX.2-klein-9B) with three networks that are never
  * needed at the same time:
@@ -8,7 +8,9 @@
  *                 after layers 9, 18 and 27 (diffusers' hidden_states[9], [18], [27], none of them normed) stacked
  *                 into one 3 x hidden vector per token. Layers 28 to 36 and lm_head are not read.
  *   transformer   Flux2Transformer2DModel: double-stream blocks, then single-stream blocks, 4-axis RoPE.
- *   vae           AutoencoderKLFlux2: 32 latent channels, 2x2 latent patches, batch-norm latent statistics.
+ *   vae           AutoencoderKLFlux2: 32 latent channels, 2x2 latent patches, batch-norm latent statistics. Its decoder
+ *                 makes the picture; its encoder (read only when a picture is sent to edit) turns each reference
+ *                 picture into tokens that ride along with the image's own in every step.
  *
  * Weights are read straight from the checkpoint's safetensors and kept in int8 with one scale per row by default
  * (COLI_IMG_BITS=16 keeps bf16, 32 f32). Activations stay f32. Every matrix product runs through qi_gemm.h, the same
@@ -35,6 +37,7 @@
 #include "qwen38_nfc.h"
 #include "qi_gemm.h"
 #include "serve_poll.h"
+#include "qwenimage_resize.h"    /* Pillow's Lanczos resize of RGBA, for the reference pictures of an edit */
 #ifdef COLI_VULKAN
 /* VK=1 and COLI_VULKAN=1: the DiT's matrices run on the GPU, all the image tokens of a product in one call. One command
  * buffer: main thread only. */
@@ -723,9 +726,11 @@ typedef struct {
     float *sgl_first, *sgl_last;    /* the whole [text ; image] sequence after the first and the last single block */
 } DitTap;
 
-/* Text rows come first. txt[Nt][joint], img[Ni][in_ch], ids [N][4] (text ids then image ids), out[Ni][in_ch]. */
-static void dit_forward(Dit *d, const float *txt, int Nt, const float *img, int Ni, const int64_t *ids, float t,
-                        float *out, DitTap *tap){
+/* Text rows come first. txt[Nt][joint], img[Ni][in_ch], ids [N][4] (text ids then image ids), out[Nout][in_ch].
+ * img holds the picture's own rows first and then any reference pictures' (editing): all Ni rows go through the blocks,
+ * the prediction is made for the first Nout only (the rest of the output would be thrown away). */
+static void dit_forward_rows(Dit *d, const float *txt, int Nt, const float *img, int Ni, int Nout, const int64_t *ids, float t,
+                             float *out, DitTap *tap){
     const int D = d->dim, I = d->inner, N = Nt + Ni, hd = d->hd, H = d->heads;
     float *temb = fmalloc(D), *act = fmalloc(D);
     dit_temb(d, t, temb);
@@ -743,7 +748,7 @@ static void dit_forward(Dit *d, const float *txt, int Nt, const float *img, int 
     if (!tap && g_vk_ready) {      /* the whole step on the device; a tap run stays on the CPU */
         float *emb = fmalloc(2 * D);
         linear(emb, act, 1, &d->no);
-        int took = fc_step(d, txt, Nt, img, Ni, Ni, cs, sn, mod_i, mod_t, mod_s, emb, out);
+        int took = fc_step(d, txt, Nt, img, Ni, Nout, cs, sn, mod_i, mod_t, mod_s, emb, out);
         free(emb);
         if (took) { free(temb); free(act); free(mod_i); free(mod_t); free(mod_s); free(cs); free(sn); return; }
     }
@@ -826,11 +831,15 @@ static void dit_forward(Dit *d, const float *txt, int Nt, const float *img, int 
     float *emb = fmalloc(2 * D);
     linear(emb, act, 1, &d->no);
     float *xi = hs + (int64_t)Nt * D;
-    layernorm_ss(nh, xi, emb + D, emb, Ni, D, d->eps);
-    if (tap && tap->norm_out) memcpy(tap->norm_out, nh, (size_t)Ni * D * 4);
-    linear(out, nh, Ni, &d->po);
+    layernorm_ss(nh, xi, emb + D, emb, Nout, D, d->eps);
+    if (tap && tap->norm_out) memcpy(tap->norm_out, nh, (size_t)Nout * D * 4);
+    linear(out, nh, Nout, &d->po);
     free(temb); free(act); free(mod_i); free(mod_t); free(mod_s); free(hs); free(cs); free(sn); free(nh); free(q); free(k);
     free(v); free(at); free(pr); free(ff); free(sw); free(cat); free(emb);
+}
+static void dit_forward(Dit *d, const float *txt, int Nt, const float *img, int Ni, const int64_t *ids, float t,
+                        float *out, DitTap *tap){
+    dit_forward_rows(d, txt, Nt, img, Ni, Ni, ids, t, out, tap);
 }
 
 /* ---- VAE decoder (AutoencoderKLFlux2: 32 latent channels, a 1x1 post-quant convolution, batch-norm latents) -------- */
@@ -851,6 +860,9 @@ typedef struct {
     int ch[4];                   /* channels of the up blocks, in decoding order */
     int groups, latent_ch; float eps, scaling, shift;
     int loaded;
+    /* the encoder, read when a picture is to be edited (vae_enc_load): the down blocks run through ch[3] .. ch[0] */
+    Conv ein, eout, equant, edc[3]; GNorm enorm; VRes edown[4][2], emid[2]; VAttn eatt;
+    int has_q, eloaded;
 } Vae;
 
 static void conv_load(shards *S, const char *name, int cin, int cout, int k, Conv *c){
@@ -913,6 +925,7 @@ static void vae_config(Vae *v, const char *model){
     jval *ps = json_get(c, "patch_size");
     int patch_ok = !ps || (ps->t == J_ARR && ps->len == 2 && ps->kids[0]->t == J_NUM && ps->kids[1]->t == J_NUM && (int)ps->kids[0]->num == 2 && (int)ps->kids[1]->num == 2);
     int pq = jbool(c, "use_post_quant_conv", 1);
+    v->has_q = jbool(c, "use_quant_conv", 1);
     jval *bo = json_get(c, "block_out_channels");
     int ok = bo && bo->t == J_ARR && bo->len == 4;
     for (int i = 0; ok && i < 4; i++) {
@@ -967,8 +980,54 @@ static void vae_load(Vae *v, const char *model){
     fprintf(stderr, "[flux2] vae decoder loaded, %.1f s\n", now_s() - t0);
 }
 
+static void vae_enc_free(Vae *v){
+    if (!v->eloaded) return;
+    conv_free(&v->ein); conv_free(&v->eout); gnorm_free(&v->enorm);
+    if (v->has_q) conv_free(&v->equant);
+    for (int b = 0; b < 4; b++) for (int r = 0; r < 2; r++) vres_free(&v->edown[b][r]);
+    for (int b = 0; b < 3; b++) conv_free(&v->edc[b]);
+    for (int i = 0; i < 2; i++) vres_free(&v->emid[i]);
+    gnorm_free(&v->eatt.gn); lin_free(&v->eatt.q); lin_free(&v->eatt.k); lin_free(&v->eatt.v); lin_free(&v->eatt.o);
+    v->eloaded = 0;
+}
+
+/* The encoder's weights (the decoder must have been loaded: its config is read). The down blocks start at the narrowest
+ * width, ch[3], and widen to ch[0], where the mid block works. */
+static void vae_enc_load(Vae *v, const char *model){
+    if (v->eloaded) return;
+    char dir[2048]; snprintf(dir, sizeof dir, "%s/vae", model);
+    shards S; memset(&S, 0, sizeof S);
+    st_init(&S, dir);
+    double t0 = now_s();
+    char n[256];
+    const int ce[4] = { v->ch[3], v->ch[2], v->ch[1], v->ch[0] }, L = v->latent_ch;
+    conv_load(&S, "encoder.conv_in", 3, ce[0], 3, &v->ein);
+    for (int b = 0; b < 4; b++)
+        for (int r = 0; r < 2; r++) {
+            snprintf(n, sizeof n, "encoder.down_blocks.%d.resnets.%d", b, r);
+            vres_load(&S, n, r == 0 ? ce[b ? b - 1 : 0] : ce[b], ce[b], &v->edown[b][r]);
+        }
+    for (int b = 0; b < 3; b++) { snprintf(n, sizeof n, "encoder.down_blocks.%d.downsamplers.0.conv", b); conv_load(&S, n, ce[b], ce[b], 3, &v->edc[b]); }
+    for (int i = 0; i < 2; i++) { snprintf(n, sizeof n, "encoder.mid_block.resnets.%d", i); vres_load(&S, n, ce[3], ce[3], &v->emid[i]); }
+    int C = ce[3];
+    gnorm_load(&S, "encoder.mid_block.attentions.0.group_norm", C, &v->eatt.gn);
+#define AT(s) (snprintf(n, sizeof n, "encoder.mid_block.attentions.0.%s", s), n)
+    lin_load(&S, AT("to_q.weight"), C, C, 32, &v->eatt.q); v->eatt.q.bias = vec_load(&S, AT("to_q.bias"), C);
+    lin_load(&S, AT("to_k.weight"), C, C, 32, &v->eatt.k); v->eatt.k.bias = vec_load(&S, AT("to_k.bias"), C);
+    lin_load(&S, AT("to_v.weight"), C, C, 32, &v->eatt.v); v->eatt.v.bias = vec_load(&S, AT("to_v.bias"), C);
+    lin_load(&S, AT("to_out.0.weight"), C, C, 32, &v->eatt.o); v->eatt.o.bias = vec_load(&S, AT("to_out.0.bias"), C);
+#undef AT
+    gnorm_load(&S, "encoder.conv_norm_out", ce[3], &v->enorm);
+    conv_load(&S, "encoder.conv_out", ce[3], 2 * L, 3, &v->eout);
+    if (v->has_q) conv_load(&S, "quant_conv", 2 * L, 2 * L, 1, &v->equant);
+    st_destroy(&S);
+    v->eloaded = 1;
+    fprintf(stderr, "[flux2] vae encoder loaded, %.1f s\n", now_s() - t0);
+}
+
 static void vae_free(Vae *v){
     if (!v->loaded) return;
+    vae_enc_free(v);
     if (v->has_pq) conv_free(&v->pq);
     free(v->bn_mean); free(v->bn_std);
     conv_free(&v->in); conv_free(&v->out); gnorm_free(&v->nout);
@@ -1059,6 +1118,22 @@ static void vattn_fwd(const Vae *v, const VAttn *a, float *x, int H, int W, floa
     for (int64_t i = 0; i < (int64_t)HW * C; i++) x[i] += t2[i];
 }
 
+/* The encoder's moments mom[h][w][2 L] (the mean, then the log-variance, per pixel) -> the reference tokens tok[(h/2)(w/2)][4 L]:
+ * the mean (the posterior's mode) split into 2x2 patches (channel = 4 c + 2 py + px, as flux2_unpatch undoes), then
+ * batch-normalised with the VAE's running statistics. */
+static void vae_tokens(const Vae *v, const float *mom, int h, int w, float *tok){
+    const int L = v->latent_ch, gh = h / 2, gw = w / 2;
+    #pragma omp parallel for schedule(static)
+    for (int n = 0; n < gh * gw; n++) {
+        int r = n / gw, c = n % gw;
+        for (int ch = 0; ch < 4 * L; ch++) {
+            int c32 = ch / 4, py = (ch / 2) % 2, px = ch % 2;
+            float z = mom[((size_t)(2 * r + py) * w + 2 * c + px) * 2 * L + c32];
+            tok[(int64_t)n * 4 * L + ch] = (z - v->bn_mean[ch]) / v->bn_std[ch];
+        }
+    }
+}
+
 #ifdef COLI_VULKAN
 #include "flux2_vae_vk.h"   /* the same decode on the device */
 #endif
@@ -1121,6 +1196,126 @@ static int vae_decode(const Vae *v, const float *z, int gh, int gw, uint8_t *rgb
     return 0;
 }
 
+/* ---- the VAE encoder and the reference pictures (editing) ---------------------------------------------- */
+
+/* A 3x3 convolution with stride 2 and the diffusers encoder's padding (none on top and left, one zero row and column at the
+ * bottom and right): y[H/2][W/2][cout] from x[H][W][cin], H and W even. Output (yy, xx) reads the input at (2 yy + ky,
+ * 2 xx + kx), zero beyond the edge. Taps in the same (kx, ky, channel) order as conv_fwd's. */
+static void conv_fwd_s2(const Conv *c, const float *x, int H, int W, float *y){
+    int Ho = H / 2, Wo = W / 2, K = 9 * c->cin;
+    QiMat m = { QI_F32, c->cout, K, c->w, NULL, 0 };
+    int R = (int)((48u << 20) / ((size_t)Wo * K));
+    if (R < 1) R = 1;
+    if (R > Ho) R = Ho;
+    float *col = fmalloc((size_t)R * Wo * K);
+    for (int y0 = 0; y0 < Ho; y0 += R) {
+        int rows = R < Ho - y0 ? R : Ho - y0;
+        #pragma omp parallel for schedule(static)
+        for (int p = 0; p < rows * Wo; p++) {
+            int yy = y0 + p / Wo, xx = p % Wo;
+            float *o = col + (size_t)p * K;
+            for (int kx = 0; kx < 3; kx++)
+                for (int ky = 0; ky < 3; ky++) {
+                    int sy = 2 * yy + ky, sx = 2 * xx + kx;
+                    if (sy >= H || sx >= W) memset(o, 0, (size_t)c->cin * 4);
+                    else memcpy(o, x + ((size_t)sy * W + sx) * c->cin, (size_t)c->cin * 4);
+                    o += c->cin;
+                }
+        }
+        qi_gemm(y + (size_t)y0 * Wo * c->cout, col, rows * Wo, &m, c->b);
+    }
+    free(col);
+}
+
+/* rgb[H][W][3] (NHWC, [-1, 1]; H and W multiples of 16) -> the reference tokens tok[(H/16)(W/16)][4 L]: the encoder's mean
+ * (the posterior's mode), split into 2x2 patches (channel = 4 c + 2 py + px, as flux2_unpatch undoes), then batch-normalised
+ * with the VAE's running statistics. 0, or -1 when the encoder is not loaded. */
+static int vae_encode(const Vae *v, const float *rgb, int H, int W, float *tok){
+    if (!v->eloaded || H % 16 || W % 16 || H < 16 || W < 16) return -1;
+#ifdef COLI_VULKAN
+    if (g_vk_ready && g_fc.planned && g_fc.on > 0 && getenv("FLUX2_VAE_CPU") == NULL && fve_encode((Vae *)v, rgb, H, W, tok) == 0) return 0;
+#endif
+    const int ce[4] = { v->ch[3], v->ch[2], v->ch[1], v->ch[0] };
+    size_t big = 0;
+    { int h = H, w = W; for (int b = 0; b < 4; b++) { size_t n = (size_t)h * w * ce[b]; if (n > big) big = n; h /= 2; w /= 2; } }
+    { size_t n = (size_t)H * W * 3; if (n > big) big = n; }
+    float *A = fmalloc(big), *Bf = fmalloc(big), *T1 = fmalloc(big), *T2 = fmalloc(big);
+    size_t mid = (size_t)(H / 8) * (W / 8) * ce[3];
+    float *T3 = fmalloc(mid), *T4 = fmalloc(mid);
+    int h = H, w = W;
+    conv_fwd(&v->ein, rgb, h, w, A);
+    float *cur = A, *oth = Bf;
+    for (int b = 0; b < 4; b++) {
+        for (int r = 0; r < 2; r++) {
+            vres_fwd(v, &v->edown[b][r], cur, h, w, oth, T1, T2);
+            float *t = cur; cur = oth; oth = t;
+        }
+        if (b < 3) {
+            conv_fwd_s2(&v->edc[b], cur, h, w, oth);
+            h /= 2; w /= 2;
+            float *t = cur; cur = oth; oth = t;
+        }
+    }
+    vres_fwd(v, &v->emid[0], cur, h, w, oth, T1, T2);
+    vattn_fwd(v, &v->eatt, oth, h, w, T1, T2, T3, T4);
+    vres_fwd(v, &v->emid[1], oth, h, w, cur, T1, T2);
+    gnorm_fwd(T1, cur, &v->enorm, h * w, ce[3], v->groups, v->eps, 1);
+    conv_fwd(&v->eout, T1, h, w, oth);                         /* [h][w][2 L]: the mean, then the log-variance */
+    const float *mom = oth;
+    if (v->has_q) { conv_fwd(&v->equant, oth, h, w, cur); mom = cur; }
+    vae_tokens(v, mom, h, w, tok);
+    free(A); free(Bf); free(T1); free(T2); free(T3); free(T4);
+    return 0;
+}
+
+/* Limits of a reference picture, as the pipeline's check_image_input has them. */
+#define FLUX2_REF_MIN_SIDE 64
+#define FLUX2_REF_MAX_ASPECT 8
+#define FLUX2_REF_AREA 1048576        /* the pipeline's: a larger picture is shrunk to this many pixels */
+
+/* The size a reference picture is worked at: shrunk (never enlarged) to at most `area` pixels with its sides truncated, then
+ * each side cut down to a multiple of 16 around the centre. 0, or -1 with msg when the picture is not one the pipeline takes. */
+static int ref_dims(int sw, int sh, double area, int *rw, int *rh, int *fw, int *fh, char *msg, size_t msgn){
+    if (sw < FLUX2_REF_MIN_SIDE || sh < FLUX2_REF_MIN_SIDE) {
+        snprintf(msg, msgn, "a reference picture is %dx%d: both sides must be at least %d pixels", sw, sh, FLUX2_REF_MIN_SIDE);
+        return -1;
+    }
+    if ((double)(sw > sh ? sw : sh) / (sw > sh ? sh : sw) > FLUX2_REF_MAX_ASPECT) {
+        snprintf(msg, msgn, "a reference picture is %dx%d: the longer side is more than %d times the shorter", sw, sh, FLUX2_REF_MAX_ASPECT);
+        return -1;
+    }
+    int w = sw, h = sh;
+    if ((double)sw * sh > area) { double s = sqrt(area / ((double)sw * sh)); w = (int)(sw * s); h = (int)(sh * s); }
+    *rw = w; *rh = h; *fw = w / 16 * 16; *fh = h / 16 * 16;
+    if (*fw < 16 || *fh < 16) { snprintf(msg, msgn, "a reference picture of %dx%d is too small once resized", sw, sh); return -1; }
+    return 0;
+}
+
+/* One reference picture as the encoder takes it: rgba[sh][sw][4] -> rgb[fh][fw][3] in [-1, 1] (a transparent picture loses its
+ * alpha as PIL's convert("RGB") does). The caller frees *rgb. 0, or -1 with msg. */
+static int ref_prepare(const uint8_t *rgba, int sw, int sh, double area, float **rgb, int *fw, int *fh, char *msg, size_t msgn){
+    int rw, rh;
+    if (ref_dims(sw, sh, area, &rw, &rh, fw, fh, msg, msgn)) return -1;
+    const uint8_t *px = rgba; uint8_t *small = NULL;
+    if (rw != sw || rh != sh) {
+        small = xmalloc((size_t)rw * rh * 4);
+        if (qir_resize_rgba(rgba, sw, sh, small, rw, rh)) { free(small); snprintf(msg, msgn, "out of memory resizing a reference picture"); return -1; }
+        px = small;
+    }
+    int left = (rw - *fw) / 2, top = (rh - *fh) / 2;
+    float *o = fmalloc((size_t)*fw * *fh * 3);
+    #pragma omp parallel for schedule(static)
+    for (int y = 0; y < *fh; y++)
+        for (int x = 0; x < *fw; x++) {
+            const uint8_t *s = px + ((size_t)(y + top) * rw + x + left) * 4;
+            float *d = o + ((size_t)y * *fw + x) * 3;
+            for (int c = 0; c < 3; c++) d[c] = s[c] / 127.5f - 1.f;
+        }
+    free(small);
+    *rgb = o;
+    return 0;
+}
+
 /* ---- the latent layout, the schedule and the sampler ------------------------------------------------ */
 
 /* The model's latent is (C = 4 x VAE channels) maps of (H/16 x W/16) cells, flattened row-major into one token per cell. */
@@ -1165,7 +1360,7 @@ static void sched_make(Sched *s, int image_seq_len, int steps){
 }
 
 /* the oracle's per-step check (a plain function: the engine is built with compilers that have no nested ones) */
-typedef struct { shards *R; int rc; int Ni, C; double lim; } StepCk;
+typedef struct { shards *R; int rc; int Ni, C; double lim; const char *pre; } StepCk;   /* pre: the dump's name stem, NULL for "latent_step" */
 static int step_check(int i, const float *xs, void *ud);
 
 /* Euler sampling from the noise in x[Ni][C]: x += (sigma_next - sigma) * v. ref[Nr][C] and ref_ids[Nr][4] are the
@@ -1180,12 +1375,12 @@ static int flux2_denoise(Dit *d, const float *txt, int Nt, const int64_t *txt_id
     memcpy(ids, txt_ids, sizeof(int64_t) * (size_t)Nt * 4);
     memcpy(ids + (int64_t)Nt * 4, img_ids, sizeof(int64_t) * (size_t)Ni * 4);
     if (Nr) memcpy(ids + (int64_t)(Nt + Ni) * 4, ref_ids, sizeof(int64_t) * (size_t)Nr * 4);
-    float *in = fmalloc((size_t)(Ni + Nr) * C), *pred = fmalloc((size_t)(Ni + Nr) * C);
+    float *in = fmalloc((size_t)(Ni + Nr) * C), *pred = fmalloc((size_t)Ni * C);
     int stopped = 0;
     for (int i = 0; i < s->steps; i++) {
         memcpy(in, x, (size_t)Ni * C * 4);
         if (Nr) memcpy(in + (int64_t)Ni * C, ref, (size_t)Nr * C * 4);
-        dit_forward(d, txt, Nt, in, Ni + Nr, ids, s->sigma[i] * 1000.f, pred, NULL);
+        dit_forward_rows(d, txt, Nt, in, Ni + Nr, Ni, ids, s->sigma[i] * 1000.f, pred, NULL);
         float dt = s->sigma[i + 1] - s->sigma[i];
         #pragma omp parallel for schedule(static)
         for (int64_t j = 0; j < (int64_t)Ni * C; j++) x[j] += dt * pred[j];
@@ -1195,220 +1390,56 @@ static int flux2_denoise(Dit *d, const float *txt, int Nt, const int64_t *txt_id
     return stopped;
 }
 
-/* ---- oracle: every stage against a reference dump (tools/flux2_ref.py) ---------------- */
+/* Editing: up to this many reference pictures, and at most this many image tokens (the picture's own and the references')
+ * in a request: every step runs all of them through attention with each other. */
+#define FLUX2_MAX_PICS 4
+#define FLUX2_MAX_ROWS 16384
+typedef struct { const uint8_t *rgba; int w, h; } FxPic;
 
-/* Compare a computed tensor with the reference: max abs error and the ratio of norms of the error and the reference. */
-static double cmp(const char *what, const float *got, const float *want, size_t n){
-    double emax = 0, en = 0, wn = 0;
-    for (size_t i = 0; i < n; i++) {
-        double d = (double)got[i] - want[i];
-        if (fabs(d) > emax) emax = fabs(d);
-        en += d * d; wn += (double)want[i] * want[i];
+/* The reference pictures of an edit as the transformer takes them: tokens rtok[Nr][C] (C = 4 x the VAE's latent channels) and
+ * their ids rids[Nr][4], (t, row, column, 0) with t = 10, 20, ... one per picture, as the pipeline numbers them. own_rows is the
+ * number of tokens of the picture being made, which with the references must stay within FLUX2_MAX_ROWS. 0, or 1 with msg;
+ * the caller frees *rtok and *rids. */
+static int ref_build(Vae *vae, const char *model, const FxPic *pics, int npics, double ref_area, int C, int own_rows,
+                     float **rtok, int64_t **rids, int *nr, char *msg, size_t msgn){
+    *rtok = NULL; *rids = NULL; *nr = 0;
+    vae_load(vae, model);
+    if (4 * vae->latent_ch != C) {
+        snprintf(msg, msgn, "the VAE's %d-channel latent does not fit the transformer's %d-channel tokens", 4 * vae->latent_ch, C);
+        return 1;
     }
-    double rel = wn > 0 ? sqrt(en / wn) : sqrt(en);
-    fprintf(stderr, "[oracle] %-26s n=%-9zu max|err| %.3e  rel %.3e\n", what, n, emax, rel);
-    return rel;
-}
-static float *ref_tensor(shards *S, const char *name, int64_t *n){
-    st_tensor *t = st_find(S, name);
-    if (!t) return NULL;
-    int64_t numel = 1; for (int i = 0; i < t->rank; i++) numel *= t->shape[i];
-    float *v = fmalloc((size_t)numel);
-    if (t->dtype == 6) {    /* int64 ids */
-        int64_t *raw = xmalloc((size_t)numel * 8);
-        st_pread_full(t->fd, raw, numel * 8, t->off, "ref");
-        for (int64_t i = 0; i < numel; i++) v[i] = (float)raw[i];
-        free(raw);
-    } else st_read_f32(S, name, v, 0);
-    if (n) *n = numel;
-    return v;
-}
-
-/* int8 weights keep a few percent; f32 weights (COLI_IMG_BITS=32) must match to summation order */
-static double oracle_limit(double f32, double bf16, double i8){ return g_bits == 32 ? f32 : g_bits == 16 ? bf16 : i8; }
-
-static int step_check(int i, const float *xs, void *ud){
-    StepCk *k = (StepCk *)ud; char nm[48]; int64_t nn = 0;
-    snprintf(nm, sizeof nm, "latent_step%d", i);
-    float *want = ref_tensor(k->R, nm, &nn);
-    if (!want || nn != (int64_t)k->Ni * k->C) { fprintf(stderr, "[oracle] %s: missing or the wrong size\n", nm); k->rc = 1; free(want); return 0; }
-    double r = cmp(nm, xs, want, (size_t)nn);
-    if (!(r < k->lim)) { fprintf(stderr, "[oracle] %s: rel %.3e is over %.1e\n", nm, r, k->lim); k->rc = 1; }
-    free(want);
-    return 0;
-}
-
-static int run_oracle(const char *model, const char *refdir){
-    shards R; memset(&R, 0, sizeof R);
-    st_init(&R, refdir);
-    static Te te;
-    te_config(&te, model);
-    te_tokenizer(&te, model);
-    int rc = 0;
-
-    /* 1. the tokenizer: the reference's chat text is in prompt_text.txt next to the dump */
-    char path[2048]; snprintf(path, sizeof path, "%s/prompt_text.txt", refdir);
-    char *ptext = read_file(path);
-    int64_t nref = 0, nmask = 0;
-    float *ids_ref = ref_tensor(&R, "ids", &nref), *mask_ref = ref_tensor(&R, "mask", &nmask);
-    if (!ids_ref || !mask_ref || nref != TE_SEQ || nmask != TE_SEQ) { fprintf(stderr, "[oracle] the dump has no ids/mask of %d\n", TE_SEQ); return 1; }
-    int nreal_ref = 0; for (int i = 0; i < TE_SEQ; i++) nreal_ref += mask_ref[i] > 0.5f;
-    /* the user's words sit between the markers of the chat text */
-    const char *u0 = ptext ? strstr(ptext, "<|im_start|>user\n") : NULL;
-    const char *u1 = ptext ? strstr(ptext, "<|im_end|>\n<|im_start|>assistant\n") : NULL;
-    if (!u0 || !u1) { fprintf(stderr, "[oracle] prompt_text.txt is not the expected chat text\n"); return 1; }
-    u0 += strlen("<|im_start|>user\n");
-    char *prompt = xmalloc((size_t)(u1 - u0) + 1);
-    memcpy(prompt, u0, (size_t)(u1 - u0)); prompt[u1 - u0] = 0;
-    int n; int *ids = te_encode_prompt(&te, prompt, &n);
-    int same = n == nreal_ref;
-    for (int i = 0; same && i < TE_SEQ; i++) same = ids[i] == (int)ids_ref[i];
-    fprintf(stderr, "[oracle] %-26s %d real of %d ids, %s\n", "tokenizer", n, TE_SEQ, same ? "identical to the reference (padding included)" : "DIFFERENT");
-    if (!same) rc = 1;
-
-    /* 2. the text encoder, from the reference's own ids */
-    int rid[TE_SEQ]; for (int i = 0; i < TE_SEQ; i++) rid[i] = (int)ids_ref[i];
-    te_load(&te, model);
-    double t0 = now_s();
-    float *emb = te_forward(&te, rid, nreal_ref);
-    fprintf(stderr, "[oracle] text encoder forward %.1f s\n", now_s() - t0);
-    int64_t ne = 0; float *emb_ref = ref_tensor(&R, "embeds", &ne);
-    if (!emb_ref || ne != (int64_t)TE_SEQ * TE_TAPS * te.hidden) { fprintf(stderr, "[oracle] bad embeds in the dump\n"); return 1; }
-    /* the real rows and the padding rows apart: a wrong mask shows in the padding rows only */
-    size_t rw = (size_t)TE_TAPS * te.hidden;
-    double rel = cmp("text encoder", emb, emb_ref, (size_t)ne);
-    double rel_real = cmp("  real rows", emb, emb_ref, (size_t)nreal_ref * rw);
-    double rel_pad = cmp("  padding rows", emb + (size_t)nreal_ref * rw, emb_ref + (size_t)nreal_ref * rw,
-                         (size_t)(TE_SEQ - nreal_ref) * rw);
-    double limit = oracle_limit(2e-4, 2e-2, 0.12);
-    if (!(rel < limit) || !(rel_real < limit) || !(rel_pad < limit)) {
-        fprintf(stderr, "[oracle] text encoder: rel %.3e / %.3e / %.3e is over %.1e\n", rel, rel_real, rel_pad, limit);
-        rc = 1;
-    }
-    free(emb); free(ids);
-    te_unload(&te);
-
-    /* 3. the transformer, from the reference's prompt embeddings (not ours): one evaluation at step 0, with taps */
-    static Dit dit;
-    dit_config(&dit, model);
-    dit_load(&dit, model);
-    {
-        int64_t nl = 0, nti = 0, nii = 0, nts = 0;
-        st_tensor *lt = st_find(&R, "init_latent");
-        float *lat0 = ref_tensor(&R, "init_latent", &nl), *tid = ref_tensor(&R, "text_ids", &nti);
-        float *iid = ref_tensor(&R, "img_ids", &nii), *tsr = ref_tensor(&R, "timesteps", &nts);
-        if (!lat0 || !lt || lt->rank != 4 || !tid || !iid || !tsr || nts < 1) { fprintf(stderr, "[oracle] bad init_latent/ids/timesteps\n"); return 1; }
-        int C = (int)lt->shape[1], gh = (int)lt->shape[2], gw = (int)lt->shape[3];
-        int Nt = TE_SEQ, Ni = gh * gw;
-        if (C != dit.in_ch || nti != (int64_t)Nt * 4 || nii != (int64_t)Ni * 4 || dit.joint != TE_TAPS * te.hidden) {
-            fprintf(stderr, "[oracle] the dump does not fit the transformer (C %d vs %d, joint %d vs %d)\n", C, dit.in_ch, dit.joint, TE_TAPS * te.hidden);
+    int fw[FLUX2_MAX_PICS], fh[FLUX2_MAX_PICS], rw, rh, rows = 0;
+    for (int k = 0; k < npics; k++) {
+        char why[300];
+        if (ref_dims(pics[k].w, pics[k].h, ref_area, &rw, &rh, &fw[k], &fh[k], why, sizeof why)) {
+            snprintf(msg, msgn, "picture %d: %s", k + 1, why);
             return 1;
         }
-        float *tok = fmalloc((size_t)Ni * C);     /* the noise packed: token n = row * gw + col, the channels C */
-        for (int n = 0; n < Ni; n++) for (int c = 0; c < C; c++) tok[(int64_t)n * C + c] = lat0[(int64_t)c * Ni + n];
-        int64_t *ids64 = xmalloc(sizeof(int64_t) * (size_t)(Nt + Ni) * 4);
-        for (int i = 0; i < Nt * 4; i++) ids64[i] = (int64_t)tid[i];
-        for (int i = 0; i < Ni * 4; i++) ids64[(int64_t)Nt * 4 + i] = (int64_t)iid[i];
-        const int D = dit.dim, N = Nt + Ni;
-        DitTap tp; memset(&tp, 0, sizeof tp);
-        tp.temb = fmalloc(D); tp.mod_i = fmalloc(6 * D); tp.mod_t = fmalloc(6 * D); tp.mod_s = fmalloc(3 * D);
-        tp.xe = fmalloc((size_t)Ni * D); tp.ce = fmalloc((size_t)Nt * D); tp.norm_out = fmalloc((size_t)Ni * D);
-        tp.sgl_first = fmalloc((size_t)N * D); tp.sgl_last = fmalloc((size_t)N * D);
-        tp.dbl_c = calloc(dit.nd ? dit.nd : 1, sizeof(float *)); tp.dbl_x = calloc(dit.nd ? dit.nd : 1, sizeof(float *));
-        for (int l = 0; l < dit.nd; l++) { tp.dbl_c[l] = fmalloc((size_t)Nt * D); tp.dbl_x[l] = fmalloc((size_t)Ni * D); }
-        float *pred = fmalloc((size_t)Ni * C);
-        t0 = now_s();
-        dit_forward(&dit, emb_ref, Nt, tok, Ni, ids64, tsr[0], pred, &tp);
-        fprintf(stderr, "[oracle] transformer forward %.1f s (%d text + %d image tokens)\n", now_s() - t0, Nt, Ni);
-        double lim = oracle_limit(3e-6, 3e-6, 0.15);   /* the tiny fixture's weights are bf16-exact: 16 bits is as exact as 32 */
-        struct { const char *name; const float *got; size_t n; } rows[64]; int nr = 0;
-        char names[64][40];
-#define ROW(nm, ptr, cnt) do { snprintf(names[nr], 40, "%s", nm); rows[nr].name = names[nr]; rows[nr].got = (ptr); rows[nr].n = (cnt); nr++; } while (0)
-        ROW("dit_temb", tp.temb, (size_t)D); ROW("dit_mod_img", tp.mod_i, (size_t)6 * D);
-        ROW("dit_mod_txt", tp.mod_t, (size_t)6 * D); ROW("dit_mod_single", tp.mod_s, (size_t)3 * D);
-        ROW("dit_x_embed", tp.xe, (size_t)Ni * D); ROW("dit_ctx_embed", tp.ce, (size_t)Nt * D);
-        for (int l = 0; l < dit.nd && nr < 60; l++) {
-            char nm[40];
-            snprintf(nm, sizeof nm, "dit_double%d_0", l); ROW(nm, tp.dbl_c[l], (size_t)Nt * D);
-            snprintf(nm, sizeof nm, "dit_double%d_1", l); ROW(nm, tp.dbl_x[l], (size_t)Ni * D);
-        }
-        { char nm[40]; snprintf(nm, sizeof nm, "dit_single%d", 0); ROW(nm, tp.sgl_first, (size_t)N * D);
-          snprintf(nm, sizeof nm, "dit_single%d", dit.ns - 1); ROW(nm, tp.sgl_last, (size_t)N * D); }
-        ROW("dit_norm_out", tp.norm_out, (size_t)Ni * D); ROW("dit_pred0", pred, (size_t)Ni * C);
-#undef ROW
-        for (int i = 0; i < nr; i++) {
-            int64_t nn = 0; float *want = ref_tensor(&R, rows[i].name, &nn);
-            if (!want || (size_t)nn != rows[i].n) { fprintf(stderr, "[oracle] %s: missing or the wrong size in the dump\n", rows[i].name); rc = 1; free(want); continue; }
-            double r = cmp(rows[i].name, rows[i].got, want, rows[i].n);
-            if (!(r < lim)) { fprintf(stderr, "[oracle] %s: rel %.3e is over %.1e\n", rows[i].name, r, lim); rc = 1; }
-            free(want);
-        }
-        free(tok); free(ids64); free(pred); free(lat0); free(tid); free(iid); free(tsr);
+        rows += (fw[k] / 16) * (fh[k] / 16);
     }
-
-    /* 4. the schedule, the loop from the reference's noise, and the VAE decode */
-    static Vae vae;
-    vae_config(&vae, model);
-    {
-        int64_t nl = 0, nti = 0, nii = 0, nsg = 0, nmu = 0;
-        st_tensor *lt = st_find(&R, "init_latent");
-        float *lat0 = ref_tensor(&R, "init_latent", &nl), *tid = ref_tensor(&R, "text_ids", &nti);
-        float *iid = ref_tensor(&R, "img_ids", &nii), *sgr = ref_tensor(&R, "sigmas", &nsg), *mur = ref_tensor(&R, "mu", &nmu);
-        if (!lat0 || !lt || lt->rank != 4 || !tid || !iid || !sgr || !mur || nsg < 2) { fprintf(stderr, "[oracle] bad dump for the loop\n"); return 1; }
-        int C = (int)lt->shape[1], gh = (int)lt->shape[2], gw = (int)lt->shape[3], Nt = TE_SEQ, Ni = gh * gw;
-        int steps = (int)nsg - 1;
-        Sched sc; sched_make(&sc, Ni, steps);
-        double smax = 0; for (int i = 0; i <= steps; i++) smax = fmax(smax, fabs((double)sc.sigma[i] - sgr[i]));
-        fprintf(stderr, "[oracle] %-26s %d steps, max|sigma err| %.2e, mu %.7f vs %.7f\n", "schedule", steps, smax, sc.mu, (double)mur[0]);
-        if (!(smax < 1e-6) || !(fabs(sc.mu - mur[0]) < 1e-6)) { fprintf(stderr, "[oracle] schedule: DIFFERENT\n"); rc = 1; }
-        float *x = fmalloc((size_t)Ni * C);
-        for (int n = 0; n < Ni; n++) for (int c = 0; c < C; c++) x[(int64_t)n * C + c] = lat0[(int64_t)c * Ni + n];
-        int64_t *tids = xmalloc(sizeof(int64_t) * (size_t)Nt * 4), *iids = xmalloc(sizeof(int64_t) * (size_t)Ni * 4), *mine = xmalloc(sizeof(int64_t) * (size_t)Ni * 4);
-        for (int i = 0; i < Nt * 4; i++) tids[i] = (int64_t)tid[i];
-        for (int i = 0; i < Ni * 4; i++) iids[i] = (int64_t)iid[i];
-        flux2_img_ids(gh, gw, mine, 0);
-        int ids_same = 1; for (int i = 0; i < Ni * 4; i++) ids_same &= mine[i] == iids[i];
-        fprintf(stderr, "[oracle] %-26s %s\n", "image position ids", ids_same ? "identical to the reference" : "DIFFERENT");
-        if (!ids_same) rc = 1;
-        StepCk ck = { &R, 0, Ni, C, oracle_limit(2e-5, 2e-5, 0.15) };
-        t0 = now_s();
-        flux2_denoise(&dit, emb_ref, Nt, tids, x, Ni, mine, NULL, 0, NULL, &sc, step_check, &ck);
-        fprintf(stderr, "[oracle] loop of %d steps %.1f s\n", steps, now_s() - t0);
-        if (ck.rc) rc = 1;
-
-        /* the decoder: the reference's own input first (the VAE alone), then ours from the loop's result */
-        vae_load(&vae, model);
-        int gh2 = 2 * gh, gw2 = 2 * gw;
-        int64_t nz = 0, nd = 0;
-        float *zr = ref_tensor(&R, "decoder_in", &nz), *dr = ref_tensor(&R, "decoded", &nd);
-        if (!zr || !dr || nz != (int64_t)vae.latent_ch * gh2 * gw2 || nd != 3LL * 8 * gh2 * 8 * gw2) { fprintf(stderr, "[oracle] bad decoder_in/decoded in the dump\n"); return 1; }
-        float *img = fmalloc((size_t)3 * 8 * gh2 * 8 * gw2);
-        t0 = now_s();
-        vae_decode(&vae, zr, gh2, gw2, NULL, img);
-        fprintf(stderr, "[oracle] VAE decode %.1f s\n", now_s() - t0);
-        double vlim = oracle_limit(1e-4, 1e-4, 1e-2);
-        double rv = cmp("vae decode (ref latent)", img, dr, (size_t)nd);
-        if (!(rv < vlim)) { fprintf(stderr, "[oracle] vae decode: rel %.3e is over %.1e\n", rv, vlim); rc = 1; }
-        float *z = fmalloc((size_t)vae.latent_ch * gh2 * gw2);
-        flux2_unpatch(&vae, x, gh, gw, z);
-        double rz = cmp("unpatch (our latent)", z, zr, (size_t)nz);
-        double zlim = oracle_limit(2e-5, 2e-5, 0.15);
-        if (!(rz < zlim)) { fprintf(stderr, "[oracle] unpatch: rel %.3e is over %.1e\n", rz, zlim); rc = 1; }
-        /* the reference's final packed latent through OUR unpatch: the layout and the batch-norm, exactly */
-        { char nm[48]; int64_t nn = 0; snprintf(nm, sizeof nm, "latent_step%d", steps - 1);
-          float *fin = ref_tensor(&R, nm, &nn);
-          if (fin && nn == (int64_t)Ni * C) {
-              flux2_unpatch(&vae, fin, gh, gw, z);
-              double r2 = cmp("unpatch (ref latent)", z, zr, (size_t)nz);
-              if (!(r2 < 1e-5)) { fprintf(stderr, "[oracle] unpatch of the reference's latent: rel %.3e\n", r2); rc = 1; }
-          } else rc = 1;
-          free(fin); }
-        free(zr); free(dr); free(img); free(z); free(x); free(tids); free(iids); free(mine);
-        free(lat0); free(tid); free(iid); free(sgr); free(mur);
+    if (own_rows + rows > FLUX2_MAX_ROWS) {
+        snprintf(msg, msgn, "the picture and its references make %d image tokens, the limit is %d: send fewer pictures, a lower "
+                 "ref_resolution or a smaller size", own_rows + rows, FLUX2_MAX_ROWS);
+        return 1;
     }
-    free(emb_ref);
-    fprintf(stderr, "[oracle] %s\n", rc ? "FAILED" : "all stages so far agree with the reference");
-    return rc;
+    vae_enc_load(vae, model);
+    float *tok = fmalloc((size_t)rows * C); int64_t *ids = xmalloc(sizeof(int64_t) * (size_t)rows * 4);
+    for (int k = 0, off = 0; k < npics; k++) {
+        float *rgb = NULL;
+        msg[0] = 0;
+        if (ref_prepare(pics[k].rgba, pics[k].w, pics[k].h, ref_area, &rgb, &rw, &rh, msg, msgn) ||
+            vae_encode(vae, rgb, rh, rw, tok + (size_t)off * C)) {
+            if (!msg[0]) snprintf(msg, msgn, "VAE encode failed for picture %d", k + 1);
+            free(rgb); free(tok); free(ids);
+            return 1;
+        }
+        free(rgb);
+        fprintf(stderr, "[flux2] picture %d: %dx%d -> %dx%d, %d reference tokens\n", k + 1, pics[k].w, pics[k].h, rw, rh, (rw / 16) * (rh / 16));
+        flux2_img_ids(rh / 16, rw / 16, ids + (int64_t)off * 4, 10 * (k + 1));
+        off += (rw / 16) * (rh / 16);
+    }
+    *rtok = tok; *rids = ids; *nr = rows;
+    return 0;
 }
 
 /* ---- RNG: splitmix64 + Box-Muller -------------------------------------------- */
@@ -1666,12 +1697,41 @@ static int step_log(int i, const float *x, void *ud){
     return s->pg && s->pg->cancelled && s->pg->cancelled(s->pg->id);
 }
 
-/* Text to picture: the prompt through the encoder (then freed unless it is resident, so the transformer has the memory),
+/* The loop of a request from the prompt's embeddings: the noise (from seed, or `noise`: C x Ni values in the pipeline's layout,
+ * [channel][cell]), the image, text and reference position ids, the schedule for the picture's own token count, and the Euler
+ * steps with the reference tokens riding along. *out receives the packed latent x[Ni][C] (the caller frees it). Returns 1 when a
+ * CANCEL stopped it (nothing in *out), else 0. */
+static int flux2_sample(Dit *dit, const float *emb, int gh, int gw, int steps, uint64_t seed, const float *noise,
+                        const float *rtok, const int64_t *rids, int Nr, const Progress *pg, double t0, float **out){
+    const int Ni = gh * gw, C = dit->in_ch, Nt = TE_SEQ;
+    float *x = fmalloc((size_t)Ni * C);
+    float *lat = (float *)noise, *own = NULL;
+    if (!lat) { own = lat = fmalloc((size_t)Ni * C); randn(lat, (size_t)Ni * C, seed); }
+    for (int n = 0; n < Ni; n++) for (int c = 0; c < C; c++) x[(int64_t)n * C + c] = lat[(int64_t)c * Ni + n];
+    free(own);
+    int64_t *tids = xmalloc(sizeof(int64_t) * (size_t)Nt * 4), *iids = xmalloc(sizeof(int64_t) * (size_t)Ni * 4);
+    for (int i = 0; i < Nt; i++) { tids[i * 4] = tids[i * 4 + 1] = tids[i * 4 + 2] = 0; tids[i * 4 + 3] = i; }
+    flux2_img_ids(gh, gw, iids, 0);
+    Sched sc; sched_make(&sc, Ni, steps);
+    StepLog sl = { pg, steps, t0, now_s() };
+    emit_progress(pg, "denoise", 0, steps, t0);
+    int stopped = flux2_denoise(dit, emb, Nt, tids, x, Ni, iids, rtok, Nr, rids, &sc, step_log, &sl);
+    free(tids); free(iids);
+    if (stopped) { free(x); return 1; }
+    *out = x;
+    return 0;
+}
+
+/* Text to picture, or with pictures (npics > 0) an edit: the prompt through the encoder (then freed unless it is resident, so
+ * the transformer has the memory), the pictures through the VAE encoder into reference tokens that ride along in every step,
  * noise from the seed, the loop, the decode. rgba[width x height x 4]; tm = encode, denoise, decode seconds. 0, or 1 with msg
- * (a cancelled request says so). pg: progress frames and cancellation, or NULL. */
+ * (a cancelled request says so). pics[npics] are RGBA at their own size, ref_area is the most pixels one is worked at.
+ * pg: progress frames and cancellation, or NULL. */
 static int flux2_generate(Te *te, Dit *dit, Vae *vae, const char *model, const char *prompt, int width, int height,
-                          int steps, uint64_t seed, uint8_t *rgba, double tm[3], const Progress *pg, char *msg, size_t msgn){
+                          int steps, uint64_t seed, const FxPic *pics, int npics, double ref_area,
+                          uint8_t *rgba, double tm[3], const Progress *pg, char *msg, size_t msgn){
     if (check_size(width, height, steps, msg, msgn)) return 1;
+    if (npics < 0 || npics > FLUX2_MAX_PICS) { snprintf(msg, msgn, "1 to %d pictures (got %d)", FLUX2_MAX_PICS, npics); return 1; }
     double t0 = now_s();
     emit_progress(pg, "encode", 0, steps, t0);
     float *emb = NULL;
@@ -1693,26 +1753,33 @@ static int flux2_generate(Te *te, Dit *dit, Vae *vae, const char *model, const c
 
     double t1 = now_s();
     dit_load(dit, model);
-    const int gh = height / 16, gw = width / 16, Ni = gh * gw, C = dit->in_ch, Nt = TE_SEQ;
+    const int gh = height / 16, gw = width / 16, Ni = gh * gw, C = dit->in_ch;
     if (dit->joint != TE_TAPS * te->hidden) {
         snprintf(msg, msgn, "the transformer wants %d-wide text rows, the encoder makes %d", dit->joint, TE_TAPS * te->hidden);
         if (own_emb) free(emb);
         return 1;
     }
-    float *lat = fmalloc((size_t)Ni * C), *x = fmalloc((size_t)Ni * C);
-    randn(lat, (size_t)Ni * C, seed);
-    for (int n = 0; n < Ni; n++) for (int c = 0; c < C; c++) x[(int64_t)n * C + c] = lat[(int64_t)c * Ni + n];
-    int64_t *tids = xmalloc(sizeof(int64_t) * (size_t)Nt * 4), *iids = xmalloc(sizeof(int64_t) * (size_t)Ni * 4);
-    for (int i = 0; i < Nt; i++) { tids[i * 4] = tids[i * 4 + 1] = tids[i * 4 + 2] = 0; tids[i * 4 + 3] = i; }
-    flux2_img_ids(gh, gw, iids, 0);
-    Sched sc; sched_make(&sc, Ni, steps);
-    StepLog sl = { pg, steps, t0, now_s() };
-    emit_progress(pg, "denoise", 0, steps, t0);
-    int stopped = flux2_denoise(dit, emb, Nt, tids, x, Ni, iids, NULL, 0, NULL, &sc, step_log, &sl);
+    /* the reference pictures: tokens and ids */
+    float *rtok = NULL; int64_t *rids = NULL; int Nr = 0;
+    double tr = now_s();
+    msg[0] = 0;
+    if (npics) {
+#ifdef COLI_VULKAN
+        if (g_vk_ready && !g_fc.planned) fc_plan(dit);     /* the encoder runs on the card when the chain does: decide that first */
+#endif
+        if (ref_build(vae, model, pics, npics, ref_area, C, Ni, &rtok, &rids, &Nr, msg, msgn)) {
+            if (own_emb) free(emb);
+            return 1;
+        }
+        double spent = now_s() - tr;
+        tm[0] += spent; t1 += spent;       /* the pictures count as encoding, not as denoising */
+    }
+    float *x = NULL;
+    int stopped = flux2_sample(dit, emb, gh, gw, steps, seed, NULL, rtok, rids, Nr, pg, t0, &x);
     if (own_emb) free(emb);
-    free(lat); free(tids); free(iids);
+    free(rtok); free(rids);
     tm[1] = now_s() - t1;
-    if (stopped) { free(x); snprintf(msg, msgn, "cancelled"); return 1; }
+    if (stopped) { snprintf(msg, msgn, "cancelled"); return 1; }
 
     double t2 = now_s();
     emit_progress(pg, "decode", steps, steps, t0);
@@ -1726,14 +1793,475 @@ static int flux2_generate(Te *te, Dit *dit, Vae *vae, const char *model, const c
     return 0;
 }
 
+/* ---- oracle: every stage against a reference dump (tools/flux2_ref.py) ---------------- */
+
+/* Compare a computed tensor with the reference: max abs error and the ratio of norms of the error and the reference. */
+static double cmp(const char *what, const float *got, const float *want, size_t n){
+    double emax = 0, en = 0, wn = 0;
+    for (size_t i = 0; i < n; i++) {
+        double d = (double)got[i] - want[i];
+        if (fabs(d) > emax) emax = fabs(d);
+        en += d * d; wn += (double)want[i] * want[i];
+    }
+    double rel = wn > 0 ? sqrt(en / wn) : sqrt(en);
+    fprintf(stderr, "[oracle] %-26s n=%-9zu max|err| %.3e  rel %.3e\n", what, n, emax, rel);
+    return rel;
+}
+static float *ref_tensor(shards *S, const char *name, int64_t *n){
+    st_tensor *t = st_find(S, name);
+    if (!t) return NULL;
+    int64_t numel = 1; for (int i = 0; i < t->rank; i++) numel *= t->shape[i];
+    float *v = fmalloc((size_t)numel);
+    if (t->dtype == 6) {    /* int64 ids */
+        int64_t *raw = xmalloc((size_t)numel * 8);
+        st_pread_full(t->fd, raw, numel * 8, t->off, "ref");
+        for (int64_t i = 0; i < numel; i++) v[i] = (float)raw[i];
+        free(raw);
+    } else st_read_f32(S, name, v, 0);
+    if (n) *n = numel;
+    return v;
+}
+
+/* int8 weights keep a few percent; f32 weights (COLI_IMG_BITS=32) must match to summation order */
+static double oracle_limit(double f32, double bf16, double i8){ return g_bits == 32 ? f32 : g_bits == 16 ? bf16 : i8; }
+
+static int step_check(int i, const float *xs, void *ud){
+    StepCk *k = (StepCk *)ud; char nm[48]; int64_t nn = 0;
+    snprintf(nm, sizeof nm, "%s%d", k->pre ? k->pre : "latent_step", i);
+    float *want = ref_tensor(k->R, nm, &nn);
+    if (!want || nn != (int64_t)k->Ni * k->C) { fprintf(stderr, "[oracle] %s: missing or the wrong size\n", nm); k->rc = 1; free(want); return 0; }
+    double r = cmp(nm, xs, want, (size_t)nn);
+    if (!(r < k->lim)) { fprintf(stderr, "[oracle] %s: rel %.3e is over %.1e\n", nm, r, k->lim); k->rc = 1; }
+    free(want);
+    return 0;
+}
+
+static int run_oracle(const char *model, const char *refdir){
+    shards R; memset(&R, 0, sizeof R);
+    st_init(&R, refdir);
+    static Te te;
+    te_config(&te, model);
+    te_tokenizer(&te, model);
+    int rc = 0;
+
+    /* 1. the tokenizer: the reference's chat text is in prompt_text.txt next to the dump */
+    char path[2048]; snprintf(path, sizeof path, "%s/prompt_text.txt", refdir);
+    char *ptext = read_file(path);
+    int64_t nref = 0, nmask = 0;
+    float *ids_ref = ref_tensor(&R, "ids", &nref), *mask_ref = ref_tensor(&R, "mask", &nmask);
+    if (!ids_ref || !mask_ref || nref != TE_SEQ || nmask != TE_SEQ) { fprintf(stderr, "[oracle] the dump has no ids/mask of %d\n", TE_SEQ); return 1; }
+    int nreal_ref = 0; for (int i = 0; i < TE_SEQ; i++) nreal_ref += mask_ref[i] > 0.5f;
+    /* the user's words sit between the markers of the chat text */
+    const char *u0 = ptext ? strstr(ptext, "<|im_start|>user\n") : NULL;
+    const char *u1 = ptext ? strstr(ptext, "<|im_end|>\n<|im_start|>assistant\n") : NULL;
+    if (!u0 || !u1) { fprintf(stderr, "[oracle] prompt_text.txt is not the expected chat text\n"); return 1; }
+    u0 += strlen("<|im_start|>user\n");
+    char *prompt = xmalloc((size_t)(u1 - u0) + 1);
+    memcpy(prompt, u0, (size_t)(u1 - u0)); prompt[u1 - u0] = 0;
+    int n; int *ids = te_encode_prompt(&te, prompt, &n);
+    int same = n == nreal_ref;
+    for (int i = 0; same && i < TE_SEQ; i++) same = ids[i] == (int)ids_ref[i];
+    fprintf(stderr, "[oracle] %-26s %d real of %d ids, %s\n", "tokenizer", n, TE_SEQ, same ? "identical to the reference (padding included)" : "DIFFERENT");
+    if (!same) rc = 1;
+
+    /* 2. the text encoder, from the reference's own ids */
+    int rid[TE_SEQ]; for (int i = 0; i < TE_SEQ; i++) rid[i] = (int)ids_ref[i];
+    te_load(&te, model);
+    double t0 = now_s();
+    float *emb = te_forward(&te, rid, nreal_ref);
+    fprintf(stderr, "[oracle] text encoder forward %.1f s\n", now_s() - t0);
+    int64_t ne = 0; float *emb_ref = ref_tensor(&R, "embeds", &ne);
+    if (!emb_ref || ne != (int64_t)TE_SEQ * TE_TAPS * te.hidden) { fprintf(stderr, "[oracle] bad embeds in the dump\n"); return 1; }
+    /* the real rows and the padding rows apart: a wrong mask shows in the padding rows only */
+    size_t rw = (size_t)TE_TAPS * te.hidden;
+    double rel = cmp("text encoder", emb, emb_ref, (size_t)ne);
+    double rel_real = cmp("  real rows", emb, emb_ref, (size_t)nreal_ref * rw);
+    double rel_pad = cmp("  padding rows", emb + (size_t)nreal_ref * rw, emb_ref + (size_t)nreal_ref * rw,
+                         (size_t)(TE_SEQ - nreal_ref) * rw);
+    double limit = oracle_limit(2e-4, 2e-2, 0.12);
+    if (!(rel < limit) || !(rel_real < limit) || !(rel_pad < limit)) {
+        fprintf(stderr, "[oracle] text encoder: rel %.3e / %.3e / %.3e is over %.1e\n", rel, rel_real, rel_pad, limit);
+        rc = 1;
+    }
+    free(emb); free(ids);
+    te_unload(&te);
+
+    /* 3. the transformer, from the reference's prompt embeddings (not ours): one evaluation at step 0, with taps */
+    static Dit dit;
+    dit_config(&dit, model);
+    dit_load(&dit, model);
+    {
+        int64_t nl = 0, nti = 0, nii = 0, nts = 0;
+        st_tensor *lt = st_find(&R, "init_latent");
+        float *lat0 = ref_tensor(&R, "init_latent", &nl), *tid = ref_tensor(&R, "text_ids", &nti);
+        float *iid = ref_tensor(&R, "img_ids", &nii), *tsr = ref_tensor(&R, "timesteps", &nts);
+        if (!lat0 || !lt || lt->rank != 4 || !tid || !iid || !tsr || nts < 1) { fprintf(stderr, "[oracle] bad init_latent/ids/timesteps\n"); return 1; }
+        int C = (int)lt->shape[1], gh = (int)lt->shape[2], gw = (int)lt->shape[3];
+        int Nt = TE_SEQ, Ni = gh * gw;
+        if (C != dit.in_ch || nti != (int64_t)Nt * 4 || nii != (int64_t)Ni * 4 || dit.joint != TE_TAPS * te.hidden) {
+            fprintf(stderr, "[oracle] the dump does not fit the transformer (C %d vs %d, joint %d vs %d)\n", C, dit.in_ch, dit.joint, TE_TAPS * te.hidden);
+            return 1;
+        }
+        float *tok = fmalloc((size_t)Ni * C);     /* the noise packed: token n = row * gw + col, the channels C */
+        for (int n = 0; n < Ni; n++) for (int c = 0; c < C; c++) tok[(int64_t)n * C + c] = lat0[(int64_t)c * Ni + n];
+        int64_t *ids64 = xmalloc(sizeof(int64_t) * (size_t)(Nt + Ni) * 4);
+        for (int i = 0; i < Nt * 4; i++) ids64[i] = (int64_t)tid[i];
+        for (int i = 0; i < Ni * 4; i++) ids64[(int64_t)Nt * 4 + i] = (int64_t)iid[i];
+        const int D = dit.dim, N = Nt + Ni;
+        DitTap tp; memset(&tp, 0, sizeof tp);
+        tp.temb = fmalloc(D); tp.mod_i = fmalloc(6 * D); tp.mod_t = fmalloc(6 * D); tp.mod_s = fmalloc(3 * D);
+        tp.xe = fmalloc((size_t)Ni * D); tp.ce = fmalloc((size_t)Nt * D); tp.norm_out = fmalloc((size_t)Ni * D);
+        tp.sgl_first = fmalloc((size_t)N * D); tp.sgl_last = fmalloc((size_t)N * D);
+        tp.dbl_c = calloc(dit.nd ? dit.nd : 1, sizeof(float *)); tp.dbl_x = calloc(dit.nd ? dit.nd : 1, sizeof(float *));
+        for (int l = 0; l < dit.nd; l++) { tp.dbl_c[l] = fmalloc((size_t)Nt * D); tp.dbl_x[l] = fmalloc((size_t)Ni * D); }
+        float *pred = fmalloc((size_t)Ni * C);
+        t0 = now_s();
+        dit_forward(&dit, emb_ref, Nt, tok, Ni, ids64, tsr[0], pred, &tp);
+        fprintf(stderr, "[oracle] transformer forward %.1f s (%d text + %d image tokens)\n", now_s() - t0, Nt, Ni);
+        double lim = oracle_limit(3e-6, 3e-6, 0.15);   /* the tiny fixture's weights are bf16-exact: 16 bits is as exact as 32 */
+        struct { const char *name; const float *got; size_t n; } rows[64]; int nr = 0;
+        char names[64][40];
+#define ROW(nm, ptr, cnt) do { snprintf(names[nr], 40, "%s", nm); rows[nr].name = names[nr]; rows[nr].got = (ptr); rows[nr].n = (cnt); nr++; } while (0)
+        ROW("dit_temb", tp.temb, (size_t)D); ROW("dit_mod_img", tp.mod_i, (size_t)6 * D);
+        ROW("dit_mod_txt", tp.mod_t, (size_t)6 * D); ROW("dit_mod_single", tp.mod_s, (size_t)3 * D);
+        ROW("dit_x_embed", tp.xe, (size_t)Ni * D); ROW("dit_ctx_embed", tp.ce, (size_t)Nt * D);
+        for (int l = 0; l < dit.nd && nr < 60; l++) {
+            char nm[40];
+            snprintf(nm, sizeof nm, "dit_double%d_0", l); ROW(nm, tp.dbl_c[l], (size_t)Nt * D);
+            snprintf(nm, sizeof nm, "dit_double%d_1", l); ROW(nm, tp.dbl_x[l], (size_t)Ni * D);
+        }
+        { char nm[40]; snprintf(nm, sizeof nm, "dit_single%d", 0); ROW(nm, tp.sgl_first, (size_t)N * D);
+          snprintf(nm, sizeof nm, "dit_single%d", dit.ns - 1); ROW(nm, tp.sgl_last, (size_t)N * D); }
+        ROW("dit_norm_out", tp.norm_out, (size_t)Ni * D); ROW("dit_pred0", pred, (size_t)Ni * C);
+#undef ROW
+        for (int i = 0; i < nr; i++) {
+            int64_t nn = 0; float *want = ref_tensor(&R, rows[i].name, &nn);
+            if (!want || (size_t)nn != rows[i].n) { fprintf(stderr, "[oracle] %s: missing or the wrong size in the dump\n", rows[i].name); rc = 1; free(want); continue; }
+            double r = cmp(rows[i].name, rows[i].got, want, rows[i].n);
+            if (!(r < lim)) { fprintf(stderr, "[oracle] %s: rel %.3e is over %.1e\n", rows[i].name, r, lim); rc = 1; }
+            free(want);
+        }
+        free(tok); free(ids64); free(pred); free(lat0); free(tid); free(iid); free(tsr);
+    }
+
+    /* 4. the schedule, the loop from the reference's noise, and the VAE decode */
+    static Vae vae;
+    vae_config(&vae, model);
+    {
+        int64_t nl = 0, nti = 0, nii = 0, nsg = 0, nmu = 0;
+        st_tensor *lt = st_find(&R, "init_latent");
+        float *lat0 = ref_tensor(&R, "init_latent", &nl), *tid = ref_tensor(&R, "text_ids", &nti);
+        float *iid = ref_tensor(&R, "img_ids", &nii), *sgr = ref_tensor(&R, "sigmas", &nsg), *mur = ref_tensor(&R, "mu", &nmu);
+        if (!lat0 || !lt || lt->rank != 4 || !tid || !iid || !sgr || !mur || nsg < 2) { fprintf(stderr, "[oracle] bad dump for the loop\n"); return 1; }
+        int C = (int)lt->shape[1], gh = (int)lt->shape[2], gw = (int)lt->shape[3], Nt = TE_SEQ, Ni = gh * gw;
+        int steps = (int)nsg - 1;
+        Sched sc; sched_make(&sc, Ni, steps);
+        double smax = 0; for (int i = 0; i <= steps; i++) smax = fmax(smax, fabs((double)sc.sigma[i] - sgr[i]));
+        fprintf(stderr, "[oracle] %-26s %d steps, max|sigma err| %.2e, mu %.7f vs %.7f\n", "schedule", steps, smax, sc.mu, (double)mur[0]);
+        if (!(smax < 1e-6) || !(fabs(sc.mu - mur[0]) < 1e-6)) { fprintf(stderr, "[oracle] schedule: DIFFERENT\n"); rc = 1; }
+        float *x = fmalloc((size_t)Ni * C);
+        for (int n = 0; n < Ni; n++) for (int c = 0; c < C; c++) x[(int64_t)n * C + c] = lat0[(int64_t)c * Ni + n];
+        int64_t *tids = xmalloc(sizeof(int64_t) * (size_t)Nt * 4), *iids = xmalloc(sizeof(int64_t) * (size_t)Ni * 4), *mine = xmalloc(sizeof(int64_t) * (size_t)Ni * 4);
+        for (int i = 0; i < Nt * 4; i++) tids[i] = (int64_t)tid[i];
+        for (int i = 0; i < Ni * 4; i++) iids[i] = (int64_t)iid[i];
+        flux2_img_ids(gh, gw, mine, 0);
+        int ids_same = 1; for (int i = 0; i < Ni * 4; i++) ids_same &= mine[i] == iids[i];
+        fprintf(stderr, "[oracle] %-26s %s\n", "image position ids", ids_same ? "identical to the reference" : "DIFFERENT");
+        if (!ids_same) rc = 1;
+        StepCk ck = { &R, 0, Ni, C, oracle_limit(2e-5, 2e-5, 0.15) };
+        t0 = now_s();
+        flux2_denoise(&dit, emb_ref, Nt, tids, x, Ni, mine, NULL, 0, NULL, &sc, step_check, &ck);
+        fprintf(stderr, "[oracle] loop of %d steps %.1f s\n", steps, now_s() - t0);
+        if (ck.rc) rc = 1;
+        /* the engine's own sampler, what a request runs (flux2_sample): same noise, ids and schedule, whole loop */
+        {
+            float *xs = NULL; char nm[48]; int64_t nn = 0;
+            snprintf(nm, sizeof nm, "latent_step%d", steps - 1);
+            float *fin = ref_tensor(&R, nm, &nn);
+            if (flux2_sample(&dit, emb_ref, gh, gw, steps, 0, lat0, NULL, NULL, 0, NULL, 0, &xs) || !fin || nn != (int64_t)Ni * C) rc = 1;
+            else {
+                double r = cmp("engine sampler (text)", xs, fin, (size_t)nn), lim2 = oracle_limit(2e-5, 2e-5, 0.15);
+                if (!(r < lim2)) { fprintf(stderr, "[oracle] engine sampler: rel %.3e is over %.1e\n", r, lim2); rc = 1; }
+            }
+            free(xs); free(fin);
+        }
+
+        /* the decoder: the reference's own input first (the VAE alone), then ours from the loop's result */
+        vae_load(&vae, model);
+        int gh2 = 2 * gh, gw2 = 2 * gw;
+        int64_t nz = 0, nd = 0;
+        float *zr = ref_tensor(&R, "decoder_in", &nz), *dr = ref_tensor(&R, "decoded", &nd);
+        if (!zr || !dr || nz != (int64_t)vae.latent_ch * gh2 * gw2 || nd != 3LL * 8 * gh2 * 8 * gw2) { fprintf(stderr, "[oracle] bad decoder_in/decoded in the dump\n"); return 1; }
+        float *img = fmalloc((size_t)3 * 8 * gh2 * 8 * gw2);
+        t0 = now_s();
+        vae_decode(&vae, zr, gh2, gw2, NULL, img);
+        fprintf(stderr, "[oracle] VAE decode %.1f s\n", now_s() - t0);
+        double vlim = oracle_limit(1e-4, 1e-4, 1e-2);
+        double rv = cmp("vae decode (ref latent)", img, dr, (size_t)nd);
+        if (!(rv < vlim)) { fprintf(stderr, "[oracle] vae decode: rel %.3e is over %.1e\n", rv, vlim); rc = 1; }
+        float *z = fmalloc((size_t)vae.latent_ch * gh2 * gw2);
+        flux2_unpatch(&vae, x, gh, gw, z);
+        double rz = cmp("unpatch (our latent)", z, zr, (size_t)nz);
+        double zlim = oracle_limit(2e-5, 2e-5, 0.15);
+        if (!(rz < zlim)) { fprintf(stderr, "[oracle] unpatch: rel %.3e is over %.1e\n", rz, zlim); rc = 1; }
+        /* the reference's final packed latent through OUR unpatch: the layout and the batch-norm, exactly */
+        { char nm[48]; int64_t nn = 0; snprintf(nm, sizeof nm, "latent_step%d", steps - 1);
+          float *fin = ref_tensor(&R, nm, &nn);
+          if (fin && nn == (int64_t)Ni * C) {
+              flux2_unpatch(&vae, fin, gh, gw, z);
+              double r2 = cmp("unpatch (ref latent)", z, zr, (size_t)nz);
+              if (!(r2 < 1e-5)) { fprintf(stderr, "[oracle] unpatch of the reference's latent: rel %.3e\n", r2); rc = 1; }
+          } else rc = 1;
+          free(fin); }
+        free(zr); free(dr); free(img); free(z); free(x); free(tids); free(iids); free(mine);
+        free(lat0); free(tid); free(iid); free(sgr); free(mur);
+    }
+
+    /* 5. editing: the reference pictures through the encoder into tokens and ids, the loop with the tokens riding along (from
+     * the reference's own tokens, then from ours), and the decode of what it makes */
+    if (st_find(&R, "ref_tokens")) {
+        int64_t nl = 0, nti = 0, nii = 0, nsg = 0, nrt = 0, nri = 0;
+        st_tensor *lt = st_find(&R, "init_latent");
+        float *lat0 = ref_tensor(&R, "init_latent", &nl), *tid = ref_tensor(&R, "text_ids", &nti);
+        float *iid = ref_tensor(&R, "img_ids", &nii), *sgr = ref_tensor(&R, "sigmas", &nsg);
+        float *rt = ref_tensor(&R, "ref_tokens", &nrt), *ri = ref_tensor(&R, "ref_ids", &nri);
+        if (!lat0 || !lt || lt->rank != 4 || !tid || !iid || !sgr || !rt || !ri || nsg < 2) { fprintf(stderr, "[oracle] bad dump for the editing stage\n"); return 1; }
+        int C = (int)lt->shape[1], gh = (int)lt->shape[2], gw = (int)lt->shape[3], Nt = TE_SEQ, Ni = gh * gw, steps = (int)nsg - 1;
+        int Nr = (int)(nrt / C);
+        if (nrt != (int64_t)Nr * C || nri != (int64_t)Nr * 4) { fprintf(stderr, "[oracle] ref_tokens/ref_ids do not fit\n"); return 1; }
+        vae_load(&vae, model);
+        vae_enc_load(&vae, model);
+        int64_t *rids = xmalloc(sizeof(int64_t) * (size_t)Nr * 4);
+        for (int i = 0; i < Nr * 4; i++) rids[i] = (int64_t)ri[i];
+        /* the pictures as the engine receives them (RGBA bytes: the dump's pixels are bytes / 127.5 - 1), through the engine's own
+         * assembly (ref_prepare, vae_encode, the ids), not just the encoder */
+        FxPic pics[FLUX2_MAX_PICS]; memset(pics, 0, sizeof pics);
+        int np = 0;
+        t0 = now_s();
+        for (; np < FLUX2_MAX_PICS; np++) {
+            char nm[40]; snprintf(nm, sizeof nm, "ref_pixels%d", np);
+            st_tensor *pt = st_find(&R, nm);
+            if (!pt) break;
+            int H = (int)pt->shape[2], W = (int)pt->shape[3];
+            int64_t nn = 0; float *chw = ref_tensor(&R, nm, &nn);
+            uint8_t *px = xmalloc((size_t)H * W * 4);
+            for (int y = 0; y < H; y++) for (int x2 = 0; x2 < W; x2++) {
+                for (int c = 0; c < 3; c++) px[((size_t)y * W + x2) * 4 + c] = (uint8_t)((chw[((size_t)c * H + y) * W + x2] + 1.f) * 127.5f + 0.5f);
+                px[((size_t)y * W + x2) * 4 + 3] = 255;
+            }
+            pics[np] = (FxPic){ px, W, H };
+            free(chw);
+        }
+        float *mt = NULL; int64_t *mi = NULL; int nbuilt = 0; char why[300] = "";
+        if (np && ref_build(&vae, model, pics, np, (double)FLUX2_REF_AREA, C, Ni, &mt, &mi, &nbuilt, why, sizeof why)) { fprintf(stderr, "[oracle] %s\n", why); return 1; }
+        for (int k = 0; k < np; k++) free((void *)pics[k].rgba);
+        int off = nbuilt;
+        fprintf(stderr, "[oracle] %d reference pictures encoded, %.1f s\n", np, now_s() - t0);
+        if (!np || off != Nr) { fprintf(stderr, "[oracle] the pictures make %d tokens, the dump has %d\n", off, Nr); rc = 1; }
+        else {
+            int ids_same = 1; for (int i = 0; i < Nr * 4; i++) ids_same &= mi[i] == rids[i];
+            fprintf(stderr, "[oracle] %-26s %s\n", "reference position ids", ids_same ? "identical to the reference" : "DIFFERENT");
+            if (!ids_same) rc = 1;
+            double elim = oracle_limit(1e-4, 1e-4, 1e-2);
+            double re = cmp("reference tokens", mt, rt, (size_t)nrt);
+            if (!(re < elim)) { fprintf(stderr, "[oracle] reference tokens: rel %.3e is over %.1e\n", re, elim); rc = 1; }
+        }
+        Sched sc; sched_make(&sc, Ni, steps);
+        int64_t *tids = xmalloc(sizeof(int64_t) * (size_t)Nt * 4), *iids = xmalloc(sizeof(int64_t) * (size_t)Ni * 4);
+        for (int i = 0; i < Nt * 4; i++) tids[i] = (int64_t)tid[i];
+        for (int i = 0; i < Ni * 4; i++) iids[i] = (int64_t)iid[i];
+        float *x = fmalloc((size_t)Ni * C), *x2 = fmalloc((size_t)Ni * C);
+        for (int n = 0; n < Ni; n++) for (int c = 0; c < C; c++) x[(int64_t)n * C + c] = x2[(int64_t)n * C + c] = lat0[(int64_t)c * Ni + n];
+        StepCk ck = { &R, 0, Ni, C, oracle_limit(2e-5, 2e-5, 0.15), "edit_latent_step" };
+        t0 = now_s();
+        flux2_denoise(&dit, emb_ref, Nt, tids, x, Ni, iids, rt, Nr, rids, &sc, step_check, &ck);
+        fprintf(stderr, "[oracle] editing loop of %d steps %.1f s (%d reference tokens)\n", steps, now_s() - t0, Nr);
+        if (ck.rc) rc = 1;
+        /* the whole path: our tokens in place of the reference's */
+        StepCk ck2 = { &R, 0, Ni, C, oracle_limit(5e-4, 5e-4, 0.2), "edit_latent_step" };
+        flux2_denoise(&dit, emb_ref, Nt, tids, x2, Ni, iids, mt, Nr, mi, &sc, step_check, &ck2);
+        if (ck2.rc) rc = 1;
+        /* the engine's own sampler, with the pictures it assembled (flux2_sample), whole loop */
+        {
+            float *xs = NULL; char nm[48]; int64_t nn = 0;
+            snprintf(nm, sizeof nm, "edit_latent_step%d", steps - 1);
+            float *fin = ref_tensor(&R, nm, &nn);
+            if (flux2_sample(&dit, emb_ref, gh, gw, steps, 0, lat0, mt, mi, Nr, NULL, 0, &xs) || !fin || nn != (int64_t)Ni * C) rc = 1;
+            else {
+                double r = cmp("engine sampler (edit)", xs, fin, (size_t)nn), lim2 = oracle_limit(5e-4, 5e-4, 0.2);
+                if (!(r < lim2)) { fprintf(stderr, "[oracle] engine sampler (edit): rel %.3e is over %.1e\n", r, lim2); rc = 1; }
+            }
+            free(xs); free(fin);
+        }
+        int gh2 = 2 * gh, gw2 = 2 * gw;
+        int64_t nz = 0, nd = 0;
+        float *zr = ref_tensor(&R, "edit_decoder_in", &nz), *dr = ref_tensor(&R, "edit_decoded", &nd);
+        if (!zr || !dr || nz != (int64_t)vae.latent_ch * gh2 * gw2 || nd != 3LL * 8 * gh2 * 8 * gw2) { fprintf(stderr, "[oracle] bad edit_decoder_in/edit_decoded\n"); return 1; }
+        float *z = fmalloc((size_t)vae.latent_ch * gh2 * gw2);
+        flux2_unpatch(&vae, x, gh, gw, z);
+        double zlim = oracle_limit(2e-5, 2e-5, 0.15);
+        double rz = cmp("unpatch (edited latent)", z, zr, (size_t)nz);
+        if (!(rz < zlim)) { fprintf(stderr, "[oracle] edited unpatch: rel %.3e is over %.1e\n", rz, zlim); rc = 1; }
+        float *img = fmalloc((size_t)nd);
+        vae_decode(&vae, zr, gh2, gw2, NULL, img);
+        double rv = cmp("vae decode (edited)", img, dr, (size_t)nd);
+        if (!(rv < oracle_limit(1e-4, 1e-4, 1e-2))) { fprintf(stderr, "[oracle] edited decode: rel %.3e\n", rv); rc = 1; }
+        free(zr); free(dr); free(z); free(img); free(x); free(x2); free(tids); free(iids); free(mt); free(mi); free(rids);
+        free(lat0); free(tid); free(iid); free(sgr); free(rt); free(ri);
+    }
+
+    /* 6. pictures of any size into the encoder's input: shrunk to the area, cut to multiples of 16 around the centre, in [-1, 1].
+     * The resize is Pillow's Lanczos; a byte may differ by a level where a release rounds a premultiply differently (2/255 here). */
+    for (int j = 0;; j++) {
+        char nm[40]; snprintf(nm, sizeof nm, "prep_src%d", j);
+        st_tensor *st = st_find(&R, nm);
+        if (!st || st->rank != 3) break;
+        int sh = (int)st->shape[0], sw = (int)st->shape[1];
+        int64_t ns = 0, no = 0;
+        float *srcf = ref_tensor(&R, nm, &ns);
+        snprintf(nm, sizeof nm, "prep_out%d", j);
+        st_tensor *ot = st_find(&R, nm);
+        float *want = ref_tensor(&R, nm, &no);
+        if (!srcf || !ot || !want || ot->rank != 4) { fprintf(stderr, "[oracle] %s: missing in the dump\n", nm); rc = 1; break; }
+        uint8_t *rgba = xmalloc((size_t)ns);
+        for (int64_t i = 0; i < ns; i++) rgba[i] = (uint8_t)(srcf[i] + 0.5f);
+        float *rgb = NULL; int fw = 0, fh = 0; char why[300] = "";
+        if (ref_prepare(rgba, sw, sh, (double)FLUX2_REF_AREA, &rgb, &fw, &fh, why, sizeof why)) { fprintf(stderr, "[oracle] picture %d: %s\n", j, why); rc = 1; }
+        else if (fh != (int)ot->shape[2] || fw != (int)ot->shape[3]) {
+            fprintf(stderr, "[oracle] preparation %d: %dx%d -> %dx%d, the pipeline makes %dx%d: DIFFERENT\n", j, sw, sh, fw, fh, (int)ot->shape[3], (int)ot->shape[2]);
+            rc = 1;
+        } else {
+            float *chw = fmalloc((size_t)no); double emax = 0;
+            for (int y = 0; y < fh; y++) for (int x = 0; x < fw; x++) for (int c = 0; c < 3; c++) chw[((size_t)c * fh + y) * fw + x] = rgb[((size_t)y * fw + x) * 3 + c];
+            for (int64_t i = 0; i < no; i++) emax = fmax(emax, fabs((double)chw[i] - want[i]));
+            char what[48]; snprintf(what, sizeof what, "preparation %d (%dx%d -> %dx%d)", j, sw, sh, fw, fh);
+            double r = cmp(what, chw, want, (size_t)no);
+            if (!(emax <= 2.0 / 127.5 + 1e-6)) { fprintf(stderr, "[oracle] preparation %d: max|err| %.3e is over two levels\n", j, emax); rc = 1; }
+            (void)r;
+            free(chw);
+        }
+        free(rgb); free(rgba); free(srcf); free(want);
+    }
+    free(emb_ref);
+    fprintf(stderr, "[oracle] %s\n", rc ? "FAILED" : "all stages so far agree with the reference");
+    return rc;
+}
+
 /* ---- serve ------------------------------------------------------------------------------------ */
 
 /* The line protocol of the image engines (image_engine.py): READY {json} once the weights are loaded, then per request
  * GEN {json} in; PROGRESS {json} frames, and IMAGE {json} + the RGBA bytes or ERROR {json} out. CANCEL {"id"} stops a request. */
 
+/* Standard base64 with padding, nothing else allowed (the gateway writes exactly this). The decoded size, or -1 when the text is
+ * malformed or does not decode to at most cap bytes. */
+static int64_t b64_decode(const char *s, uint8_t *out, size_t cap){
+    static int8_t tab[256]; static int ready;
+    if (!ready) {
+        memset(tab, -1, sizeof tab);
+        const char *a = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        for (int i = 0; i < 64; i++) tab[(unsigned char)a[i]] = (int8_t)i;
+        ready = 1;
+    }
+    size_t n = strlen(s), o = 0;
+    if (n % 4) return -1;
+    for (size_t i = 0; i < n; i += 4) {
+        int v[4], pad = 0;
+        for (int k = 0; k < 4; k++) {
+            unsigned char c = (unsigned char)s[i + k];
+            if (c == '=') {
+                if (i + 4 != n || k < 2) return -1;
+                pad++; v[k] = 0;
+            } else if (pad || tab[c] < 0) return -1;
+            else v[k] = tab[c];
+        }
+        size_t take = 3 - (size_t)pad;
+        if (o + take > cap) return -1;
+        uint32_t w = ((uint32_t)v[0] << 18) | ((uint32_t)v[1] << 12) | ((uint32_t)v[2] << 6) | (uint32_t)v[3];
+        out[o++] = (uint8_t)(w >> 16);
+        if (take > 1) out[o++] = (uint8_t)(w >> 8);
+        if (take > 2) out[o++] = (uint8_t)w;
+    }
+    return (int64_t)o;
+}
+
+/* The reference pictures are worked at up to ref_resolution x ref_resolution pixels. The pipeline's own cap is 1024 x 1024, and the
+ * result at 1024 is exactly its; 768 is the default because every reference token goes through attention with all the others in each
+ * step, and the attention is what a step costs (docs/flux2.md has the timings). */
+#define FLUX2_EDIT_SRC_SIDE 4096
+#define FLUX2_REF_RES 768
+#define FLUX2_REF_RES_MIN 256
+#define FLUX2_REF_RES_MAX 1024
+
+/* GEN with "images": [{"width", "height", "data": base64 of RGBA bytes}, ...] (1 to FLUX2_MAX_PICS), optional "ref_resolution"
+ * and "width"/"height" (default: the first picture's, as the pipeline takes it). Always answers. */
+static void serve_edit(Te *te, Dit *dit, Vae *vae, const char *model, jval *j, const char *id, const char *prompt, int dsteps){
+    char msg[512] = "";
+    jval *imgs = json_get(j, "images");
+    int n = imgs && imgs->t == J_ARR ? imgs->len : -1, made = 0;
+    FxPic src[FLUX2_MAX_PICS]; memset(src, 0, sizeof src);
+    uint8_t *rgba = NULL;
+    if (n < 1 || n > FLUX2_MAX_PICS) { snprintf(msg, sizeof msg, "`images` must hold 1 to %d pictures", FLUX2_MAX_PICS); send_error(id, msg); return; }
+    for (; made < n; made++) {
+        jval *im = imgs->kids[made], *d = im && im->t == J_OBJ ? json_get(im, "data") : NULL;
+        int w = (int)jnum(im, "width", 0), h = (int)jnum(im, "height", 0);
+        if (w < 1 || h < 1 || w > FLUX2_EDIT_SRC_SIDE || h > FLUX2_EDIT_SRC_SIDE || !d || d->t != J_STR) {
+            snprintf(msg, sizeof msg, "picture %d needs width and height (1 to %d) and data (base64 RGBA)", made + 1, FLUX2_EDIT_SRC_SIDE);
+            goto done;
+        }
+        size_t want = (size_t)w * h * 4;
+        uint8_t *buf = xmalloc(want);
+        int64_t got = b64_decode(d->str, buf, want);
+        if (got != (int64_t)want) {
+            snprintf(msg, sizeof msg, "picture %d: data does not decode to %dx%d RGBA (%zu bytes)", made + 1, w, h, want);
+            free(buf); goto done;
+        }
+        src[made] = (FxPic){ buf, w, h };
+    }
+    {
+        int ref_res = (int)jnum(j, "ref_resolution", FLUX2_REF_RES), steps = (int)jnum(j, "steps", dsteps);
+        int w = (int)jnum(j, "width", 0), h = (int)jnum(j, "height", 0);
+        uint64_t seed = (uint64_t)jnum(j, "seed", (double)(time(NULL) & 0x7fffffff));
+        if (ref_res < FLUX2_REF_RES_MIN || ref_res > FLUX2_REF_RES_MAX) {
+            snprintf(msg, sizeof msg, "ref_resolution must be between %d and %d (got %d)", FLUX2_REF_RES_MIN, FLUX2_REF_RES_MAX, ref_res);
+            goto done; }
+        double area = (double)ref_res * ref_res;
+        if (w == 0 || h == 0) {            /* the pipeline's default: the first picture's size, as the references are cut */
+            int rw, rh;
+            char why[300];
+            if (ref_dims(src[0].w, src[0].h, area, &rw, &rh, &w, &h, why, sizeof why)) { snprintf(msg, sizeof msg, "picture 1: %s", why); goto done; }
+        }
+        if (check_size(w, h, steps, msg, sizeof msg)) goto done;
+        g_cancel_pending = 0;
+        rgba = xmalloc((size_t)w * h * 4);
+        double tm[3];
+        Progress pg = { id, serve_cancelled, 0 };
+        if (flux2_generate(te, dit, vae, model, prompt, w, h, steps, seed, src, n, area, rgba, tm, &pg, msg, sizeof msg)) goto done;
+        send_image(id, w, h, seed, steps, tm, rgba);
+        msg[0] = 0;
+    }
+done:
+    if (msg[0]) send_error(id, msg);
+    for (int i = 0; i < made; i++) free((void *)src[i].rgba);
+    free(rgba);
+}
+
 static int serve_loop(Te *te, Dit *dit, Vae *vae, const char *model, int dw, int dh, int dsteps){
+    /* a checkpoint edits when its VAE has the encoder's weights */
+    int can_edit = 0;
+    {
+        char dir[2100]; snprintf(dir, sizeof dir, "%s/vae", model);
+        shards S; memset(&S, 0, sizeof S);
+        st_init(&S, dir);
+        can_edit = st_find(&S, "encoder.conv_in.weight") != NULL;
+        st_destroy(&S);
+    }
     printf("READY {\"model\":\"flux2-klein\",\"default_width\":%d,\"default_height\":%d,\"default_steps\":%d,"
-           "\"min_side\":%d,\"max_side\":%d,\"multiple\":16}\n", dw, dh, dsteps, FLUX2_MIN_SIDE, FLUX2_MAX_SIDE);
+           "\"min_side\":%d,\"max_side\":%d,\"multiple\":16", dw, dh, dsteps, FLUX2_MIN_SIDE, FLUX2_MAX_SIDE);
+    if (can_edit)
+        printf(",\"edit\":true,\"max_edit_images\":%d,\"max_source_side\":%d,"
+               "\"ref_resolution\":{\"default\":%d,\"min\":%d,\"max\":%d}",
+               FLUX2_MAX_PICS, FLUX2_EDIT_SRC_SIDE, FLUX2_REF_RES, FLUX2_REF_RES_MIN, FLUX2_REF_RES_MAX);
+    printf("}\n");
     fflush(stdout);
     char *line;
     for (;;) {
@@ -1753,14 +2281,15 @@ static int serve_loop(Te *te, Dit *dit, Vae *vae, const char *model, int dw, int
         uint64_t seed = (uint64_t)jnum(j, "seed", (double)(time(NULL) & 0x7fffffff));
         if (!j) send_error(id, "bad GEN line (not JSON)");
         else if (!prompt || !*prompt) send_error(id, "empty prompt");
-        else if (json_get(j, "images")) send_error(id, "this build does not edit pictures yet");
+        else if (json_get(j, "images") && !can_edit) send_error(id, "this checkpoint cannot edit pictures (its VAE has no encoder)");
+        else if (json_get(j, "images")) serve_edit(te, dit, vae, model, j, id, prompt, dsteps);
         else if (check_size(w, h, steps, msg, sizeof msg)) send_error(id, msg);
         else {
             g_cancel_pending = 0;
             uint8_t *rgba = xmalloc((size_t)w * h * 4);
             double tm[3];
             Progress pg = { id, serve_cancelled, 0 };
-            if (flux2_generate(te, dit, vae, model, prompt, w, h, steps, seed, rgba, tm, &pg, msg, sizeof msg)) send_error(id, msg);
+            if (flux2_generate(te, dit, vae, model, prompt, w, h, steps, seed, NULL, 0, 0, rgba, tm, &pg, msg, sizeof msg)) send_error(id, msg);
             else send_image(id, w, h, seed, steps, tm, rgba);
             free(rgba);
         }
@@ -1779,7 +2308,8 @@ static void flux2_vk_report(void){
 #ifdef COLI_VULKAN
     if (g_vk_ready) fprintf(stderr, "[VK] flux2: %llu matmuls on the GPU\n", coli_vk_matmul_calls());
     fc_report();
-    if (g_fvv.decodes) fprintf(stderr, "[VK] flux2 vae: %llu decodes on the device\n", g_fvv.decodes);
+    if (g_fvv.decodes || g_fvv.encodes)
+        fprintf(stderr, "[VK] flux2 vae: %llu decodes, %llu encodes on the device\n", g_fvv.decodes, g_fvv.encodes);
 #endif
 }
 
@@ -1788,7 +2318,7 @@ static void usage(void){
         "usage: flux2 --model DIR --prompt TEXT [--width 1024] [--height 1024] [--steps 4] [--seed N] --out FILE.png\n"
         "       flux2 --model DIR --serve        line protocol: READY, then GEN {json} in, PROGRESS/IMAGE/ERROR out\n"
         "       flux2 --model DIR --ref REFDIR   compare every stage with a reference dump (tools/flux2_ref.py)\n"
-        "       (editing with reference pictures is not built yet)\n"
+        "       editing: a GEN line with \"images\" in --serve (see image_engine.py); a picture is shrunk to ref_resolution^2 pixels\n"
         "env:   COLI_IMG_BITS=8|16|32 weight storage (default 8: int8 rows)\n"
         "       COLI_IMG_ACT8=0  f32 activations in the DiT (default where VNNI exists: int8)\n"
         "       COLI_IMG_TE=resident|stage  keep the text encoder loaded between prompts (serve default: resident)\n"
@@ -1854,7 +2384,7 @@ int main(int argc, char **argv){
     const char *te_env = getenv("COLI_IMG_TE");
     g_te_resident = repeat > 1 || (te_env && !strcmp(te_env, "resident"));
     for (int r = 0; r < repeat; r++) {     /* --repeat N: the same picture again, to time a warm engine */
-        if (flux2_generate(&te, &dit, &vae, model, prompt, width, height, steps, seed + (uint64_t)r, rgba, tm, NULL, msg, sizeof msg)) {
+        if (flux2_generate(&te, &dit, &vae, model, prompt, width, height, steps, seed + (uint64_t)r, NULL, 0, 0, rgba, tm, NULL, msg, sizeof msg)) {
             fprintf(stderr, "[flux2] %s\n", msg); return 1;
         }
         if (write_png(out, rgba, width, height)) { fprintf(stderr, "[flux2] cannot write %s\n", out); return 1; }

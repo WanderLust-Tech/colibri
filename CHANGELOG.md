@@ -12,8 +12,16 @@ A third picture model, from black-forest-labs' diffusers checkpoints, read as th
 2048. The engine is held to diffusers stage by stage (the real 4B to within 1e-5 of a float32 reference) and runs on the Vulkan card as one
 chain, with the VAE decoder on the device too: a 1024x1024 picture takes 28 s (9B) or 17 s (4B) on an RTX 5090, against 99 s and 49 s for
 512x512 on the CPU. Installable with `coli model install flux2-klein-9b` (a Hugging Face token that has accepted the terms) or
-`flux2-klein-4b`; served on `/v1/images/generations`, `coli run`, `coli chat` and the dashboard. Editing with reference pictures is not
-built yet. See [docs/flux2.md](docs/flux2.md).
+`flux2-klein-4b`; served on `/v1/images/generations`, `coli run`, `coli chat` and the dashboard. See [docs/flux2.md](docs/flux2.md).
+
+### FLUX.2 klein edits pictures
+
+`POST /v1/images/edits` takes up to four pictures and an instruction on `flux2-klein-9b` and `-4b`, as it does on Qwen-Image, and the dashboard's
+attach button appears when one is selected. Each picture is shrunk to `ref_resolution` (256 to 1024, default 768), cut to a multiple of 16,
+encoded by the VAE (on the card too) and its tokens ride along in every step, as the diffusers pipeline does it; the output takes the first
+picture's size unless you give one. Held to diffusers on a tiny pipeline (the preparation exactly, the encoder and the editing loop to 1e-6)
+and checked by 26 mutations. A 1024 x 1024 reference costs about 80 s on the 4B and a 768 one about 16 s: the attention grows with the square of
+the sequence. See [docs/flux2.md](docs/flux2.md#editing-f6).
 
 ### A picture in a chat is read once, not on every turn (Qwen3.6)
 

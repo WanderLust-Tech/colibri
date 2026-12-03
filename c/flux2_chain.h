@@ -31,7 +31,7 @@
 
 typedef struct {
     int ok, failed, planned, on;
-    int N, Nl;                   /* rows the buffers hold; latent rows (image + reference) */
+    int N, Nl, Ni;               /* rows the buffers hold; latent rows (image + reference); rows predicted (the image's own) */
     VkcBuf *prm;                 /* the RMS norms of q and k: per double block [nq | nk | naq | nak] (hd each), then per single [nq | nk] */
     VkcBuf *mod;                 /* VKC_UP, a step's [mod_img 6D | mod_txt 6D | mod_single 3D | out 2D], every scale as (1 + scale) */
     VkcBuf *cs;                  /* VKC_UP, the rows' (cos, sin) pairs, [N][hd] */
@@ -223,7 +223,10 @@ static int fc_step(Dit *d, const float *txt, int Nt, const float *lat, int Nl, i
     if (hd % 2 || D > 4096) { fc_off("a head or a row its ops do not take"); return 0; }
     if (!vkc_attn_full_ready()) { fc_off("the full attention does not load for this head size"); return 0; }
     if (!vkc_enc_ready()) { fc_off("the layer-norm shader does not load"); return 0; }
-    if (N != g_fc.N || Nl != g_fc.Nl) { if (!fc_buffers(d, N, Nt, Nl, Ni)) return 0; g_fc.N = N; g_fc.Nl = Nl; }
+    if (N != g_fc.N || Nl != g_fc.Nl || Ni != g_fc.Ni) {
+        if (!fc_buffers(d, N, Nt, Nl, Ni)) return 0;
+        g_fc.N = N; g_fc.Nl = Nl; g_fc.Ni = Ni;
+    }
     {                                      /* the rows' rotations: (cos, sin) pairs */
         float *c = vkc_ptr(g_fc.cs);
         for (int r = 0; r < N; r++)

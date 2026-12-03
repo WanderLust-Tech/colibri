@@ -1,8 +1,8 @@
 # FLUX.2 klein (working notes, in progress)
 
-Status: **2026-12-03: text to picture works, on the CPU and on the Vulkan card, through the router, the installer, `coli run` and
-the dashboard** (`c/flux2.c`, F0 to F5 below), 4B and 9B, held to diffusers stage by stage. Not built yet: editing with
-reference pictures (F6). This file is the spec the port is built and tested against; it is
+Status: **2026-12-03: text to picture and editing with reference pictures work, on the CPU and on the Vulkan card, through the
+router, the installer, `coli run` and the dashboard** (`c/flux2.c`, F0 to F6 below), 4B and 9B, held to diffusers stage by stage.
+This file is the spec the port is built and tested against; it is
 read from the diffusers 0.43 source (`pipeline_flux2_klein.py`, `transformer_flux2.py`) and the model folders'
 `config.json` files, not from memory. Target: `black-forest-labs/FLUX.2-klein-9B` (FLUX Non-Commercial licence,
 gated: a Hugging Face token that has accepted the licence). The same code must also run `FLUX.2-klein-4B`
@@ -52,10 +52,15 @@ gated: a Hugging Face token that has accepted the licence). The same code must a
      attention output and MLP output, one fused output projection, gated residual.
    - Final: drop the text tokens, `norm_out` (adaptive LayerNorm from `temb`; check the scale/shift order against the
      weights), `proj_out` to 128 channels.
-5. **Reference pictures (editing).** Each reference is resized to at most 1024x1024 total area, cropped to a multiple of 16,
-   encoded by the VAE (mode, not a sample), patchified 2x2, **normalised with the VAE's batch-norm statistics**
+5. **Reference pictures (editing).** Each reference must be at least 64 pixels on both sides and at most 8:1; one larger than
+   1024x1024 total area is shrunk to it (Lanczos, the sides truncated: `int(w x sqrt(area / (w x h)))`, never enlarged), then each
+   side is cut down to a multiple of 16 around the centre (a crop, not a resize), the alpha channel is dropped and the pixels go
+   to [-1, 1]. The VAE encodes it (the posterior's mode, not a sample; the encoder's 64 channels are the mean and the
+   log-variance, `quant_conv` applied), the mean is patchified 2x2, **normalised with the VAE's batch-norm statistics**
    (`(x - running_mean) / sqrt(running_var + 1e-4)`), packed like the noise, and its tokens are appended after the image
-   tokens in every step; only the first `H/16 x W/16` output tokens are used. Positions use the `t` offsets above.
+   tokens in every step; only the first `H/16 x W/16` output tokens are used. Positions use the `t` offsets above. The
+   schedule's `mu` counts the picture's own tokens only. With no `height` and `width`, the output takes the size of the
+   **first** picture (the pipeline's loop is `height = height or image_height`, so the first one sets it and the rest leave it).
 6. **Decode.** Unpack, undo the normalisation (`x x std + mean`), unpatchify (128 channels to 32 channels at twice the
    size), VAE decode in float32.
 
@@ -86,9 +91,15 @@ distilled klein is run without guidance: more than 4 steps is slower and no bett
 multiples of 16 from 256 to 2048. The router runs it on the card when `--gpu auto` finds room (about 14 GB for the 9B, 6 GB for the 4B,
 plus a picture's buffers) and on the CPU otherwise.
 
+Editing is `POST /v1/images/edits` on a klein model, the same request as Qwen-Image's (`image` as one or more files in a
+multipart request or as data URLs in JSON, up to 4; `prompt`, `seed`, `steps`, optional `size`, optional `ref_resolution`), and the
+dashboard's attach button appears when a klein model is selected. See [Editing](#editing-f6) below for the rules; the short
+version is that the output takes the first picture's size unless you give one, and that a reference costs time (every reference
+token is attended to by every other token in every step).
+
 Settings, all environment variables of the engine: `COLI_IMG_BITS=8|16|32` (weight storage, default int8 rows),
 `COLI_IMG_TE=resident|stage` (keep the text encoder loaded: the serve default), `FLUX2_ATTN=coop` (the attention on the matrix units),
-`FLUX2_VAE_CPU=1` (decode on the CPU), `FLUX2_PROF=1`, `COLI_VK_CHAIN=0` (no chain: the matrices go to the card one by one).
+`FLUX2_VAE_CPU=1` (encode and decode on the CPU), `FLUX2_PROF=1`, `COLI_VK_CHAIN=0` (no chain: the matrices go to the card one by one).
 
 ## Order of work
 
@@ -100,7 +111,8 @@ Settings, all environment variables of the engine: `COLI_IMG_BITS=8|16|32` (weig
 5. **F4 the card** (the Vulkan chain, as for Z-Image and Qwen-Image), measured on the 5090.
 6. **F5 the surfaces:** `coli run`, the gateway (`/v1/images/generations`), the router, the model installer and its
    catalog entry (the 9B needs the token), the dashboard, the VS Code extension's model list.
-7. **F6 reference pictures:** the VAE encoder, the reference tokens, `/v1/images/edits`, the dashboard attach button.
+7. **F6 reference pictures (done 2026-12-03):** the VAE encoder, the reference tokens, `/v1/images/edits`, the dashboard attach
+   button. See [Editing](#editing-f6).
 
 Checks at every stage: the engine's tensors against diffusers on the tiny fixture within a stated tolerance, mutations of
 the engine caught by the tests, and the real checkpoints held to the pipeline the way the Z-Image and Qwen-Image ports were.
@@ -153,3 +165,61 @@ decode to 6e-7 with the chain and the device VAE; the tiny fixture agrees to the
 went from 11.9 s to 2.4 s. 23 mutations of the device code and its glue were run against the oracle on the card (a wrong
 modulation offset, a swapped gate and up half, a missing bias, a wrong GroupNorm group, ...); 22 are caught, and the one it
 cannot see is an epsilon of 1e-6 left out of a normalisation.
+
+## Editing (F6)
+
+Built 2026-12-03 and held to diffusers the way the rest of the port is. A request with pictures (`GEN` with `images` on the
+engine's line protocol, `POST /v1/images/edits` on the gateway) goes: prompt through the text encoder as always, every picture
+through `ref_prepare` (the pipeline's resize, crop and normalisation) and the VAE encoder into reference tokens with their
+position ids, then the same loop as text to picture with the reference tokens riding along in every step.
+
+**What a request may say.** Up to 4 pictures (the gateway shrinks one over 2048 pixels a side or 4 MP before the engine sees it,
+which the pipeline would not do: send what you want worked on). Each picture is at least 64 pixels a side and at most 8:1, as the
+pipeline checks. `ref_resolution` (256 to 1024, default 768) is the most pixels a reference is worked at, as the side of a square:
+a larger picture is shrunk to that area, a smaller one is never enlarged, and each side is then cut down to a multiple of 16
+around the centre. At 1024 this is exactly the pipeline's own rule (its constant is 1024 x 1024); 768 is the default because of the
+cost below. With no `size`, the output has the first picture's size after that cut, as the pipeline does (Qwen-Image's engine takes
+the last picture's; this one follows its own pipeline). A `size` of your own may differ from the pictures'. The picture's tokens and
+the references' together are limited to 16384, which four references at 1024 would pass: the engine says so before it starts.
+Alpha is dropped, as PIL's `convert("RGB")` does. There is no mask and no inpainting: the references are context, not canvas.
+
+**What it costs.** Each reference adds `(side / 16)^2` tokens to every step (a 768 x 768 picture is 2304, a 1024 x 1024 one 4096),
+and the attention, 80 to 90% of the device time, grows with the square of the whole sequence (text 512 + the picture's own +
+the references'). On the RTX 5090, the 4B, 4 steps, `FLUX2_ATTN=coop`, the card shared with other work while these were taken
+(so a clean card is faster):
+
+| output / reference | tokens in a step | the picture |
+|---|---|---|
+| 512 x 512, one reference at 512 | 512 + 1024 + 1024 | about 8 s |
+| 768 x 768, one reference at 768 | 512 + 2304 + 2304 | about 16 s |
+| 1024 x 1024, one reference at 1024 | 512 + 4096 + 4096 | about 80 s (16 s a step, the attention 15.6 of the 16.9 s) |
+
+The f32 attention kernel (the default) takes about twice that at 1024. Text to picture at 1024 x 1024 is 4608 tokens and 2 to 3 s a
+step, so the step time rises faster than the token count: the attention kernel is the thing to improve (a flash-attention shader
+for this shape is the note above), and the cost of editing at full size comes from it. Encoding a 1024 x 1024 reference takes about 4 s
+on the card (about 10 s on the CPU: the mid block's attention over 16384 pixels runs on the CPU either way).
+
+**On the card.** The encoder is the decoder's blocks walked the other way and runs through the same device ops (`flux2_vae_vk.h`,
+`fve_encode`): `conv_in`, four down blocks of two residual blocks, a stride-2 convolution after the first three, the mid block
+(its attention on the CPU, as the decoder's), GroupNorm, `conv_out` and `quant_conv`. The stride-2 convolution needed its own tap
+shader, `shaders/chain_vae_s2.comp` (the diffusers encoder pads one zero row and column at the bottom and right and convolves with
+stride 2 and no padding): a new file beside `chain_vae.comp`, which is untouched, with `vkc_vae_s2` in `vk_chain.c`. `fc_step`
+already took reference rows (`Nl` rows through the blocks, `Ni` predicted), so the chain needed only its buffers keyed on both.
+
+**Held to diffusers (`tools/flux2_ref.py --refs=2`, `--ref` oracle, tiny fixture, CI).** The reference dump now carries: two reference
+pictures of different aspect and their encodings (`ref_tokens`, `ref_ids`), the editing loop from the same noise after every step
+(`edit_latent_stepK`), its decoder input and decoded picture, and four pictures of other sizes with what the pipeline's
+preprocessing makes of them (`prep_src` / `prep_out`: 130x75, 1300x1100 that must be shrunk, 97x211 and 64x512, with an alpha
+channel that varies). The engine's checks, in float32-equivalent mode: the encoder's tokens 6e-7, the position ids identical, the
+editing loop's steps 4e-8 to 3e-6 from the reference's tokens and from the engine's own, the engine's real sampler
+(`flux2_sample`, what a request runs) 3e-6, the edited decode 1e-6, and the preparation **exactly equal** to the pipeline's output (0
+error on all four, the resize included: `qwenimage_resize.h`, ported from Pillow). The same on the card, with the encoder on the
+device (rel 5e-7). 26 mutations of the editing code (a wrong `t` offset, rows and columns swapped, the second picture overwriting
+the first, no batch-norm, the log-variance half, symmetric padding on the downsample, a skipped residual block, a crop from the
+corner, a rounded instead of truncated shrink, the schedule counting the references, ...) are all caught by the oracle. The serve
+tests (`tests/test_flux2_engine_serve.py`) cover the frames, determinism, the size rule, `ref_resolution`, the refusals (short or
+malformed data, too small, too thin, too many tokens, too many pictures) and that a refused request leaves the engine ready.
+
+**Not done.** No flash-attention kernel (the cost above), no key/value cache for the references (they are the same every step, but
+the blocks are bidirectional, so a cache would be an approximation: the pipeline does not do it), no mask or inpainting, and the
+real 9B's editing is held to the 4B's checks and to looking at the pictures, not to a float32 reference (a float32 9B is 32 GB).

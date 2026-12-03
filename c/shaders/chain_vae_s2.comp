@@ -1,0 +1,29 @@
+#version 450
+// FLUX.2's VAE encoder on the chain (vk_chain.c, vkc_vae_s2; flux2_vae_vk.h): the taps of its stride-2 downsampling
+// convolutions, an im2col for vkc_matmul. Maps are channel-last, [H][W][C]. One thread per output element.
+// The diffusers encoder pads the input by one zero row at the bottom and one zero column on the right and convolves with
+// stride 2 and no padding, so output pixel (row, col) of the Ho x Wo = H/2 x W/2 map reads the input at
+// (2 row + ky, 2 col + kx), zero beyond the H x W map. A band of output rows y0.. is made at a time; a pixel's nine taps
+// are 9*C floats ordered [kx][ky][c], the order flux2.c permutes the weights to (as chain_vae.comp's mode 0 does):
+//   o[o_off + p*9C + kx*3C + ky*C + c] = x[x_off + (sy*W + sx)*C + c],   sy = 2*row + ky, sx = 2*col + kx.
+// The push constants: C, H, W, Wo, y0, n, x_off, o_off.
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer XB { float x[]; };
+layout(std430, binding = 1) buffer OB { float o[]; };
+layout(push_constant) uniform P {
+    int C, H, W, Wo, y0, n, x_off, o_off;
+} p;
+
+void main() {
+    int i = int(gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 256u);
+    if (i >= p.n) return;
+    int C3 = 3 * p.C, C9 = 9 * p.C;
+    int px = i / C9, rem = i - px * C9;
+    int kx = rem / C3, r2 = rem - kx * C3, ky = r2 / p.C, c = r2 - ky * p.C;
+    int row = p.y0 + px / p.Wo, col = px - (px / p.Wo) * p.Wo;
+    int sy = 2 * row + ky, sx = 2 * col + kx;
+    float v = 0.0;
+    if (sy < p.H && sx < p.W) v = x[p.x_off + (sy * p.W + sx) * p.C + c];
+    o[p.o_off + i] = v;
+}

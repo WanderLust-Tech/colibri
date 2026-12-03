@@ -3677,6 +3677,30 @@ int vkc_gnorm(VkcBuf *x, VkcBuf *y, VkcBuf *st, VkcBuf *w, const VkcGn *p) {
     return record(KGN.pipe, b2, 4, &pc, sizeof pc, gx, gy, 1);
 }
 
+/* chain_vae_s2.comp (FLUX.2's VAE encoder: the taps of a stride-2 convolution): made on first use */
+static struct { VkShaderModule mod; VkPipeline pipe; int tried; } g_ks2[2];
+#define KS2 (g_ks2[g_kd])
+static void ks2_shutdown(void) {
+    if (KS2.pipe) vkDestroyPipeline(KC.dev, KS2.pipe, NULL);
+    if (KS2.mod) vkDestroyShaderModule(KC.dev, KS2.mod, NULL);
+    memset(&KS2, 0, sizeof KS2);
+}
+int vkc_vae_s2_ready(void) {
+    if (!vkc_ready()) return 0;
+    if (!KS2.pipe && !KS2.tried) {
+        KS2.tried = 1;
+        if ((KS2.mod = load_module(KC.core.spv_path, "chain_vae_s2.spv"))) KS2.pipe = make_pipe(KS2.mod, NULL);
+    }
+    return KS2.pipe != VK_NULL_HANDLE;
+}
+int vkc_vae_s2(VkcBuf *x, VkcBuf *o, const VkcVaeS2 *p) {
+    if (p->n < 1 || p->C < 1 || p->Wo < 1 || !x || !o || !vkc_vae_s2_ready()) return 0;
+    KC.kind = PK_EW;
+    VkcBind bd[2] = {B(x, 0), B(o, 1)};
+    uint32_t gx, gy; grid(((uint64_t)p->n + 255) / 256, &gx, &gy);
+    return record(KS2.pipe, bd, 2, p, sizeof *p, gx, gy, 1);
+}
+
 static VkPipeline ke_pipe(void) {
     if (KE.pipe || KE.tried || !vkc_ready()) return KE.pipe;
     KE.tried = 1;
@@ -3999,6 +4023,7 @@ void vkc_shutdown(void) {
     kva_shutdown();
     kcd_shutdown();
     kgn_shutdown();
+    ks2_shutdown();
     for (int i = 0; i < P_NPIPE; i++) {
         if (KC.pipe[i]) vkDestroyPipeline(KC.dev, KC.pipe[i], NULL);
         if (KC.mod[i]) vkDestroyShaderModule(KC.dev, KC.mod[i], NULL);

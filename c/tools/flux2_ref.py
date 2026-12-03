@@ -214,5 +214,24 @@ if NREFS:
         keep(f"ref_pixels{k}", c.float().numpy())
     log("reference encodings done")
 
+    # ---- 6. a picture of any size into the encoder's input: what Flux2KleinPipeline.__call__ does to each `image` (shrink to
+    # the 1024 x 1024 area when larger, sides cut to multiples of 16 around the centre, [-1, 1]); the engine's ref_prepare
+    # must match it. The pictures are smooth with an alpha channel that varies, so the premultiplied resize is exercised.
+    prng = np.random.RandomState(SEED + 1)
+    for j, (pw, ph, alpha) in enumerate([(130, 75, False), (1300, 1100, True), (97, 211, True), (64, 512, False)]):
+        low = (prng.rand(ph // 20 + 2, pw // 20 + 2, 4) * 255).astype(np.uint8)
+        src = np.asarray(Image.fromarray(low, "RGBA").resize((pw, ph), Image.BICUBIC)).copy()
+        src[..., 3] = (128 + np.linspace(0, 127, pw)[None, :].repeat(ph, 0)).astype(np.uint8) if alpha else 255
+        im = Image.fromarray(src, "RGBA")
+        iw, ih = im.size
+        if iw * ih > 1024 * 1024:
+            im = pipe.image_processor._resize_to_target_area(im, 1024 * 1024)
+            iw, ih = im.size
+        iw, ih = iw // 16 * 16, ih // 16 * 16
+        out = pipe.image_processor.preprocess(im, height=ih, width=iw, resize_mode="crop")
+        keep(f"prep_src{j}", src.astype(np.float32))
+        keep(f"prep_out{j}", out.float().numpy())
+    log("picture preparation done")
+
 save_file(tensors, os.path.join(OUT, "ref.safetensors"))
 log(f"saved {OUT}/ref.safetensors ({len(tensors)} tensors) and image.png")
