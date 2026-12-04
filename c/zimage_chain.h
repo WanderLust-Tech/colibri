@@ -118,14 +118,15 @@ static int zic_buffers(Dit *d, int T, int Nx) {
  * seconds a block on an integrated GPU, past a driver's job timeout. */
 static int zic_attn(const Dit *d, int T, size_t KO, size_t VO) {
     int D = d->dim, H = d->heads, hd = d->hd;
-    long long b = vkc_attn_slice_budget(), per = (long long)T * H * hd;
-    int rr = b > 0 ? (int)(b / per / 16 * 16) : T;
-    if (rr < 16) rr = 16;
-    int ok = 1;
+    int rr = vkc_attn_full_slice(T, T, H, hd);
+    /* flash attention on the matrix units where the device has them (chain_attn_fa.comp; f16 operands, the f32 kernel's result to about
+     * 1e-3, under the weights' own rounding); COLI_VK_ZI_ATTN=f32 keeps the f32 kernel */
+    const char *ae = getenv("COLI_VK_ZI_ATTN");
+    int ok = 1, flash = !(ae && !strcmp(ae, "f32")) && vkc_attn_full_flash_ready(hd);
     for (int r0 = 0; ok && r0 < T; r0 += rr) {
         int n = T - r0 < rr ? T - r0 : rr;
         VkcAttnFull f = {n, T, H, hd, r0 * D, D, (int)KO, (int)VO, D, r0 * D, D, 1.f / sqrtf((float)hd)};
-        ok = vkc_attn_full(g_zic.qkv, g_zic.a, &f);
+        ok = (flash && vkc_attn_full_flash(g_zic.qkv, g_zic.a, &f)) || vkc_attn_full(g_zic.qkv, g_zic.a, &f);   /* a decline records nothing */
         ok = ok && (r0 + rr >= T || (vkc_submit(0) && vkc_begin()));
     }
     return ok;

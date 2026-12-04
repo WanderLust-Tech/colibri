@@ -50,6 +50,7 @@ the clone that serves port 8000):
 | `context_length` on the model card | `26af52c9` | yes | yes | yes (2026-11-10): `gemma4.exe` and `qwen36.exe` relinked, router restarted |
 | Z-Image-Turbo (text to picture) | `feat/zimage` | yes (`6a506de9`) | yes | yes (2026-11-18), 2.21 |
 | FLUX.2 klein 9B and 4B (text to picture and editing with reference pictures) | local main (2026-12-03) | yes (`0174bb79`) | yes | yes (2026-12-03: text to picture, then editing); both models uninstalled the same day (the user found the pictures mundane), the code stays, 2.45 |
+| Flash attention for Z-Image, Qwen-Image and FLUX.2 (`chain_attn_fa.comp`), and whole attention slices on a discrete GPU | local `main` (2026-12-03) | no | no | no, 2.48 |
 | JoyCaption Beta One (a picture in, a caption out; `joycaption.c`, family `joycaption`), its decode chain, the tower on the card and the dashboard's caption modes | `main` (2026-12-04) | yes (`1f2555cd`) | yes | yes (2026-12-04, the faster decode 2026-12-03): `joycaption.exe` is the `VK=1` build (backups `.prev-chain`, `.prev-tower`, `.prev-attn`), `web/dist` rebuilt, router restarted; the model folder is in `colibri-models`, 2.46 (the second one: see 2.46 JoyCaption) |
 | Installing and removing models while it runs (`coli model install`, router API, dashboard) | `feat/model-installer` | yes (`6b0e6432`) | yes | yes (2026-11-19), 2.22 |
 | Embeddings, `/v1/embeddings` (Qwen3-Embedding) | `feat/embeddings` | yes (`a6a2407a`) | yes | yes (2026-11-20), 2.23 |
@@ -897,6 +898,23 @@ Responses API to chat completions, which is all Codex speaks; the fork's `coli l
   `${NAME}` references, the plan), `RouterApi.mcpServers()`, `McpManager` with the router as a second source (started in parallel, approvals kept in VS Code's
   storage, `colibri.routerMcpServers`), **Colibri: Review MCP Servers from the Router**, the menu's approve and revoke. 24 new tests (8 in a real VS Code with a real
   MCP server), 25 of 25 mutants caught. Extension repo, not yet pushed.
+
+### 2.48 Flash attention for the diffusion engines (`main`, 2026-12-03; local, not pushed, not deployed)
+
+- **The kernel** (`shaders/chain_attn_fa.comp`, `chain_attn_cvt.comp`, `vkc_attn_full_flash`): a diffusion step's attention, every row over every row, as one-pass flash
+  attention on KHR cooperative matrices; a subgroup owns 16 query rows for the whole walk (Q in registers, the output in accumulators), a workgroup stages 64 keys of K and
+  then of V as f16 in shared memory, the running maximum moves only when a row passes it by more than 2^8 (the rare rescale goes through shared memory), and the operands are
+  converted to f16 once a call (Q scaled by scale * log2 e, K and V head-major and padded). Head widths 32, 64, 128. At 4608 tokens, 24 heads of 128: 2.1 ms against 6.4 for the
+  two-pass matrix kernel and 16.4 for the f32 one (122 against 41 and 16 TFLOP/s on the RTX 5090). Opt-out `COLI_VK_ATTN_FA=0`; an integrated GPU keeps f32 unless `COLI_VK_ATTN_FA=1`.
+- **Wired into** Z-Image, Qwen-Image (int8 weights, as the two-pass kernel was) and FLUX.2 as the default, with `COLI_VK_ZI_ATTN=f32`, `COLI_VK_QI_ATTN=f32` and
+  `FLUX2_ATTN=f32` to keep the f32 kernel, and a decline (a scratch too big for the device) falling back to it. Measured on the real models, 1024x1024: Z-Image a step 2.65 s to 2.0,
+  Qwen-Image 1.68 s to 0.97, pictures 59 and 66 dB from the f32 ones; the f32 path is bit for bit what it was. FLUX.2: not re-measured (no klein model is installed); the tiny fixture's
+  oracle and 17 serve tests pass on the card on the new path.
+- **A regression found on the way**: a0f043c2 (the Windows slice default 2^30, for Qwen3.6's 150K-token chats) cut every diffusion chain's attention into slices of 64 rows (24 to 30
+  workgroups on a card of 170 multiprocessors): a rebuild of `zimage.exe` or `qwenimage.exe` from the tree took 4.9 and 4.8 s a step against the live 2.65 and 1.68 (built 2026-11-25).
+  `vkc_attn_full_slice` now gives the diffusion chains whole slices on a discrete GPU (2^36 units); an integrated GPU or an explicit `COLI_VK_ATTN_SLICE` keeps the budget.
+- **Held**: 11 flash cases of `tests/test_vk_chain.c` (partial row groups and key blocks, head widths 32, 64 and 128, scores wide enough that the maximum keeps moving, which is what the
+  rescale is for), the slicing rule, 20 mutations of the shaders and 5 of the host side, all caught; `COLI_VK_CHAIN_BENCH=attn` times the three kernels at a real shape.
 
 ### 2.47 Gemma 4's attention in registers (branch `main`, 2026-11-25; pushed (`a532f360`) and live)
 

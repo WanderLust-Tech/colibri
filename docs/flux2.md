@@ -98,7 +98,7 @@ version is that the output takes the first picture's size unless you give one, a
 token is attended to by every other token in every step).
 
 Settings, all environment variables of the engine: `COLI_IMG_BITS=8|16|32` (weight storage, default int8 rows),
-`COLI_IMG_TE=resident|stage` (keep the text encoder loaded: the serve default), `FLUX2_ATTN=coop` (the attention on the matrix units),
+`COLI_IMG_TE=resident|stage` (keep the text encoder loaded: the serve default), `FLUX2_ATTN=f32|coop` (the attention is flash attention on the matrix units by default; `coop` the older two-pass kernel, `f32` the f32 one),
 `FLUX2_VAE_CPU=1` (encode and decode on the CPU), `FLUX2_PROF=1`, `COLI_VK_CHAIN=0` (no chain: the matrices go to the card one by one).
 
 ## Order of work
@@ -149,16 +149,24 @@ engine with `make flux2 VK=1`; run with `COLI_VULKAN=1`. The text encoder can st
 |---|---|---|
 | prompt through the encoder | 1.3 s | 1.4 s |
 | 4 denoising steps | 13.6 s | 24 s |
-| with `FLUX2_ATTN=coop` | 9.6 s | 18.4 s |
+| with `FLUX2_ATTN=coop` (before the slicing fix, below) | 9.6 s | 18.4 s |
 | VAE decode | 2.1 s | 2.1 s |
 | first picture of a process (loads everything) | about 30 s | about 56 s |
 | on the CPU for comparison (512x512) | 49 s | 99 s |
 
-The attention is 80% of the device time at 1024x1024 (4608 tokens): 116 ms a block on the 4B with the f32 kernel, 75 ms with
-`FLUX2_ATTN=coop` (the matrix units, f16 inputs: the picture is 60 dB from the f32 one, visually the same). Both are a few
-TFLOP/s on a card whose matrix units can do ten times that, so a flash-attention kernel written for this shape is the next
-speed-up (the shared `chain_attn_full.comp` is generic). The GEMMs run at about 70 TFLOP/s. `coop` is opt-in because on an
-integrated GPU the f32 kernel was faster for Qwen-Image; `COLI_VK_CHAIN_PROF=1` prints where the device time goes.
+The table above was measured with the attention in slices of 64 rows (the Windows default of `COLI_VK_ATTN_SLICE`, 2^30, written for a
+150K-token chat on Qwen3.6): a 1024x1024 step's attention was 72 submissions a block of 24 workgroups each on a card of 170
+multiprocessors, so the f32 kernel (116 ms a block) and the two-pass matrix kernel (75 ms) ran at a seventh of their speed. A discrete
+GPU now takes the step's attention whole (`vkc_attn_full_slice`: 2^36 positions x rows x heads x head width, 0.3 s of the f32 kernel on a
+card that does one TFLOP/s; an integrated GPU, or an explicit `COLI_VK_ATTN_SLICE`, keeps its budget), and the default kernel is flash
+attention, `chain_attn_fa.comp`: one pass over the keys, a subgroup owning 16 query rows for the whole walk, Q in registers, K and V staged
+as f16 (converted once a call by `chain_attn_cvt.comp`), the running maximum moved only when a row passes it by more than 2^8 (the
+accumulators are not addressable per row, so a rescale goes through shared memory and is rare). At 4608 tokens, 24 heads of 128, in isolation
+(`COLI_VK_CHAIN_BENCH=attn tests/test_vk_chain`): f32 kernel 16.4 ms (16 TFLOP/s), two-pass matrix kernel 6.4 ms (41), flash 2.1 ms (122),
+a 9B-shaped 32 heads 3.0 ms (115). Its f16 operands give the f32 kernel's result to about 2e-4 relative (the picture 59 to 66 dB from the f32
+one on Z-Image and Qwen-Image, see [zimage.md](zimage.md) and [qwen-image.md](qwen-image.md)). **Not re-measured on the real klein
+models** (both were uninstalled, so only the tiny fixture, head width 32, ran the new path: the oracle agrees with diffusers to the same
+numbers as with the f32 kernel, 17 serve tests pass on the card). `COLI_VK_CHAIN_PROF=1` prints where the device time goes.
 
 On the real 4B (float32 diffusers reference, bf16 weights as stored): the four loop steps agree to 7.5e-6 and the VAE
 decode to 6e-7 with the chain and the device VAE; the tiny fixture agrees to the CPU's rounding. The VAE decode of 1024x1024
@@ -185,7 +193,7 @@ Alpha is dropped, as PIL's `convert("RGB")` does. There is no mask and no inpain
 
 **What it costs.** Each reference adds `(side / 16)^2` tokens to every step (a 768 x 768 picture is 2304, a 1024 x 1024 one 4096),
 and the attention, 80 to 90% of the device time, grows with the square of the whole sequence (text 512 + the picture's own +
-the references'). On the RTX 5090, the 4B, 4 steps, `FLUX2_ATTN=coop`, the card shared with other work while these were taken
+the references'). On the RTX 5090, the 4B, 4 steps, `FLUX2_ATTN=coop` and the 64-row slices of the note above, the card shared with other work while these were taken
 (so a clean card is faster):
 
 | output / reference | tokens in a step | the picture |

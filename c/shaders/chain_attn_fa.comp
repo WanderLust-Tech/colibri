@@ -1,0 +1,158 @@
+#version 450
+// A diffusion step's attention, every query row over every key row, as one-pass flash attention on cooperative
+// matrices (vk_chain.c, vkc_attn_full_flash; chain_attn_cvt.comp writes its operands). KHR cooperative matrix,
+// f16 x f16 -> f32 in 16 x 16 tiles.
+//   o[o_off + i*o_row + h*HD + d] = sum_t softmax_t(q_i . k_t) v_t[d]
+// Q arrives scaled by scale * log2 e, so the softmax is exp2 and nothing multiplies a score.
+// A workgroup is NSUB subgroups; a subgroup owns 16 query rows of one head for the whole walk over the keys:
+//   * its Q tiles sit in registers (HD / 16 A operands), its output in HD / 16 accumulators;
+//   * the workgroup stages a block of BC keys of K, then of V, in shared memory (whole 16-byte copies from the
+//     head-major f16 arrays, rows padded by one 16-byte step), all subgroups reading the same tiles;
+//   * S = Q K^T goes tile by tile to the subgroup's slice of shared memory, where its lanes (LPR a row) take the
+//     row maxima and exponentials; P is written back as f16 and multiplies V into the accumulators;
+//   * the running maximum moves only when a row's maximum passes it by more than THR (2^THR is the largest P),
+//     and when it does the accumulators go through shared memory to be scaled by exp2(old - new): a row's
+//     accumulator elements are not addressable per row, so the rescale is rare and spelled out, not free;
+//   * the sum l is kept in f32 per lane, merged across the row's lanes at the end.
+// Rows past S read zeros, keys past T are masked (their K and V rows are zeros too). Specialization constants:
+// HD (32, 64 or 128) and SG (the subgroup size the pipeline requires, 16 to 64; NSUB = 128 / SG, 16 * NSUB rows a
+// workgroup). Shared memory: 17.4 KB of K or V, 4.3 KB of scores and 2.3 KB of P a subgroup.
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : enable
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const int HD = 128;
+layout(constant_id = 1) const int SG = 32;
+#define NSUB (128 / SG)
+#define LPR (SG / 16)               // lanes a row of the scores
+#define BC 64                       // keys a block
+#define NDT (HD / 16)               // dim tiles
+#define NKT (BC / 16)               // key tiles a block
+#define U4 (HD / 8)                 // 16-byte steps a row
+#define KSTR (U4 + 1)               // the staged rows' stride in 16-byte steps
+#define SSTR (BC + 4)               // the scores' row stride, floats
+#define PSTR (BC + 8)               // P's row stride, halves
+#define THR 8.0
+
+layout(std430, binding = 0) readonly buffer QKV { uvec4 qkv[]; };   // Q, K, V as chain_attn_cvt.comp wrote them
+layout(std430, binding = 1) writeonly buffer OB { float o[]; };
+layout(push_constant) uniform P {
+    int S, T, H, Sp, Tp, o_off, o_row, pad;
+} p;
+
+shared uvec4 skv[BC * KSTR];
+shared float ss[NSUB * 16 * SSTR];
+shared float16_t sp[NSUB * 16 * PSTR];
+shared float sal[NSUB * 16];
+
+void stage(int base, int t) {       // a block of K or V (64 key rows of one head, contiguous) into skv
+    for (int e = t; e < BC * U4; e += 128) {
+        int key = e / U4, c = e - key * U4;
+        skv[key * KSTR + c] = qkv[base + e];
+    }
+}
+
+void main() {
+    int t = int(gl_LocalInvocationID.x), sg = t / SG, lane = t - sg * SG;
+    int h = int(gl_WorkGroupID.y), r0 = int(gl_WorkGroupID.x) * (16 * NSUB);
+    int row = lane / LPR, part = lane - row * LPR;
+    int qbase = (h * p.Sp + r0 + 16 * sg) * U4;                      // this subgroup's Q rows, in 16-byte steps
+    int kbase = p.H * p.Sp * U4 + h * p.Tp * U4;                    // K of this head
+    int vbase = kbase + p.H * p.Tp * U4;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> qa[NDT];
+    [[unroll]] for (int dt = 0; dt < NDT; dt++)
+        coopMatLoad(qa[dt], qkv, qbase + dt * 2, U4, gl_CooperativeMatrixLayoutRowMajor);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[NDT];
+    [[unroll]] for (int dt = 0; dt < NDT; dt++)
+        acc[dt] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    float m = -1e30, l = 0.0;
+    int sbase = sg * 16 * SSTR, pbase = sg * 16 * PSTR;
+    for (int kb = 0; kb < p.T; kb += BC) {
+        barrier();
+        stage(kbase + kb * U4, t);
+        barrier();
+        [[unroll]] for (int kt = 0; kt < NKT; kt++) {
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c =
+                coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+            [[unroll]] for (int dt = 0; dt < NDT; dt++) {
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+                coopMatLoad(b, skv, kt * 16 * KSTR + dt * 2, KSTR, gl_CooperativeMatrixLayoutColumnMajor);
+                c = coopMatMulAdd(qa[dt], b, c);
+            }
+            coopMatStore(c, ss, sbase + kt * 16, SSTR, gl_CooperativeMatrixLayoutRowMajor);
+        }
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+        // the row's scores: this lane's share of the keys
+        float mx = -1e30;
+        [[unroll]] for (int j = 0; j < BC / LPR; j++) {
+            int key = j * LPR + part;
+            float s = kb + key < p.T ? ss[sbase + row * SSTR + key] : -1e30;
+            mx = max(mx, s);
+        }
+        [[unroll]] for (int d = 1; d < LPR; d <<= 1) mx = max(mx, subgroupShuffleXor(mx, uint(d)));
+        bool moved = mx > m + THR;                       // this row's maximum passed the running one by enough
+        float alpha = 1.0, mn = m;
+        if (moved) { mn = mx; alpha = exp2(m - mx); }
+        bool rescale = subgroupAny(moved && m > -1e29);   // a row with something in its accumulators moved
+        float sum = 0.0;
+        [[unroll]] for (int j = 0; j < BC / LPR; j++) {
+            int key = j * LPR + part;
+            float pv = kb + key < p.T ? exp2(ss[sbase + row * SSTR + key] - mn) : 0.0;
+            sum += pv;
+            sp[pbase + row * PSTR + key] = float16_t(pv);
+        }
+        l = l * alpha + sum;
+        m = mn;
+        if (rescale) {                                    // O *= alpha per row, through shared memory
+            if (part == 0) sal[sg * 16 + row] = alpha;
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+            [[unroll]] for (int dt = 0; dt < NDT; dt++) {
+                coopMatStore(acc[dt], ss, sbase, 16, gl_CooperativeMatrixLayoutRowMajor);   // the slice is free: S is consumed
+                subgroupMemoryBarrierShared();
+                subgroupBarrier();
+                for (int e = lane; e < 256; e += SG) ss[sbase + e] *= sal[sg * 16 + (e >> 4)];
+                subgroupMemoryBarrierShared();
+                subgroupBarrier();
+                coopMatLoad(acc[dt], ss, sbase, 16, gl_CooperativeMatrixLayoutRowMajor);
+                subgroupMemoryBarrierShared();
+                subgroupBarrier();
+            }
+        }
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+        barrier();                                        // every subgroup is done with K
+        stage(vbase + kb * U4, t);
+        barrier();
+        [[unroll]] for (int dt = 0; dt < NDT; dt++) {
+            [[unroll]] for (int kk = 0; kk < NKT; kk++) {
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+                coopMatLoad(a, sp, pbase + kk * 16, PSTR, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(b, skv, kk * 16 * KSTR + dt * 2, KSTR, gl_CooperativeMatrixLayoutRowMajor);
+                acc[dt] = coopMatMulAdd(a, b, acc[dt]);
+            }
+        }
+    }
+    // l over the row's lanes, then O / l a tile at a time through the free slice of scores
+    [[unroll]] for (int d = 1; d < LPR; d <<= 1) l += subgroupShuffleXor(l, uint(d));
+    if (part == 0) sal[sg * 16 + row] = 1.0 / l;
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+    [[unroll]] for (int dt = 0; dt < NDT; dt++) {
+        coopMatStore(acc[dt], ss, sbase, 16, gl_CooperativeMatrixLayoutRowMajor);
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+        for (int e = lane; e < 256; e += SG) {
+            int r = e >> 4, i = r0 + 16 * sg + r;
+            if (i < p.S) o[p.o_off + i * p.o_row + h * HD + dt * 16 + (e & 15)] = ss[sbase + e] * sal[sg * 16 + r];
+        }
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+    }
+}

@@ -1,0 +1,37 @@
+#version 450
+// chain_attn_fa.comp's operands (vk_chain.c, vkc_attn_full_flash): a diffusion step's Q, K and V, read from the
+// token-major f32 buffer chain_attn_full.comp reads, written as f16 pairs packed in uints, head-major and
+// zero-padded, so the attention kernel stages a key block with whole 16-byte copies and never converts:
+//   Q: [H][Sp][HD/2] uints, times p.qscale (the softmax's scale times log2 e: the kernel uses exp2)
+//   K: [H][Tp][HD/2], V: [H][Tp][HD/2] (K, then V, after Q's H*Sp*HD/2 uints)
+// Rows past S (Q) or T (K, V) are zeros. A thread takes 8 dims of a row: two float4 reads, one uvec4 write.
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer QKV { float x[]; };
+layout(std430, binding = 1) writeonly buffer OUT { uvec4 y[]; };
+layout(push_constant) uniform P {
+    int S, T, H, hd, q_off, q_row, k_off, v_off, kv_row, Sp, Tp, pad;
+    float qscale;
+} p;
+uint pk(float a, float b) { return packHalf2x16(vec2(a, b)); }
+void main() {
+    uint gid = gl_WorkGroupID.x + gl_WorkGroupID.y * 65535u;
+    uint i = gid * 256u + gl_LocalInvocationID.x;
+    uint c8 = uint(p.hd) / 8u;                        // uvec4 a row
+    uint nq = uint(p.H) * uint(p.Sp) * c8, nk = uint(p.H) * uint(p.Tp) * c8;
+    if (i >= nq + 2u * nk) return;
+    int which;                                        // 0 Q, 1 K, 2 V
+    uint j = i;
+    int rows, valid, off, row;
+    float sc = 1.0;
+    if (j < nq) { which = 0; rows = p.Sp; valid = p.S; off = p.q_off; row = p.q_row; sc = p.qscale; }
+    else if (j < nq + nk) { which = 1; j -= nq; rows = p.Tp; valid = p.T; off = p.k_off; row = p.kv_row; }
+    else { which = 2; j -= nq + nk; rows = p.Tp; valid = p.T; off = p.v_off; row = p.kv_row; }
+    uint c = j % c8, r = (j / c8) % uint(rows), h = j / (c8 * uint(rows));
+    vec4 a = vec4(0.0), b = vec4(0.0);
+    if (int(r) < valid) {
+        uint at = uint(off) + r * uint(row) + h * uint(p.hd) + c * 8u;
+        a = vec4(x[at], x[at + 1u], x[at + 2u], x[at + 3u]) * sc;
+        b = vec4(x[at + 4u], x[at + 5u], x[at + 6u], x[at + 7u]) * sc;
+    }
+    y[i] = uvec4(pk(a.x, a.y), pk(a.z, a.w), pk(b.x, b.y), pk(b.z, b.w));
+}

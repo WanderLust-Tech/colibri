@@ -5,6 +5,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Flash attention for Z-Image, Qwen-Image and FLUX.2
+
+A diffusion step's attention runs as one-pass flash attention on the card's matrix units (`chain_attn_fa.comp`): 2.1 ms against 16.4 for the f32 kernel at 4608 tokens. On an RTX 5090 at
+1024x1024 a Z-Image step went from 2.65 s to 2.0 and a Qwen-Image step from 1.68 s to 0.97, the pictures 59 to 66 dB from the f32 ones. A discrete GPU also takes a step's attention whole
+instead of in 64-row slices, which the Windows slice default had made of a rebuild (4.9 and 4.8 s a step). `COLI_VK_ATTN_FA=0` and `COLI_VK_ZI_ATTN=f32` / `COLI_VK_QI_ATTN=f32` /
+`FLUX2_ATTN=f32` turn it off. [docs/fork-changes.md](docs/fork-changes.md) 2.48
+
 ### JoyCaption: JSON mode and several pictures
 
 `response_format` (`json_object`, `json_schema`, `gbnf`) limits JoyCaption's answer to the grammar, with a picture or without, and a conversation may carry up to 8 pictures, each read at the start of the

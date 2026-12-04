@@ -1812,6 +1812,20 @@ static long long attn_slice_budget(void) {
     return v < 0 ? 0 : v;
 }
 long long vkc_attn_slice_budget(void) { return attn_slice_budget(); }
+/* Rows a slice of a diffusion step's attention (vkc_attn_full and its kin: S query rows over T keys) takes; S: no slicing. An integrated GPU, or
+ * COLI_VK_ATTN_SLICE set, keeps the budget (rows x positions x heads x head dim) as the chains' own sums had it: a big picture's attention is seconds
+ * a block on a 780M, past a driver's job timeout. A discrete GPU slices at 2^36 of those (about a 0.3 s submission of the f32 kernel on a card that
+ * does one TFLOP/s, and nothing at all for a 4608-token FLUX.2 or Z-Image step): the Windows default of 2^30 cut a 1024 x 1024 step's attention into
+ * slices of 64 rows, 24 to 30 workgroups each on a card of 170 multiprocessors, and every attention kernel ran at a seventh of its speed. */
+int vkc_attn_full_slice(int S, int T, int H, int hd) {
+    const char *e = getenv("COLI_VK_ATTN_SLICE");
+    long long b = attn_slice_budget();
+    if (!(e && *e) && vkc_ready() && !KC.core.integrated) b = 1LL << 36;
+    if (b <= 0 || S < 1) return S;
+    long long per = (long long)T * H * hd, rr = per > 0 ? b / per / 16 * 16 : S;
+    if (rr < 16) rr = 16;
+    return rr >= S ? S : (int)rr;
+}
 static int attn_slice_wg(void) {
     const char *e = getenv("COLI_VK_ATTN_SLICE_WG");
     int v = e && *e ? atoi(e) : KC.core.integrated ? 0 : 64;
@@ -3515,11 +3529,17 @@ static struct { VkShaderModule mod; VkPipeline pipe; int tried; } g_ke[2];
 #define KE (g_ke[g_kd])
 /* chain_attn_full.comp (a diffusion step's attention): made on first use, a pipeline per
  * head dim (its specialization constant) */
-static struct { VkShaderModule mod; VkPipeline pipe[3]; int tried; VkShaderModule cmod; VkPipeline cpipe[2]; int ctried; } g_kf[2];
+static struct { VkShaderModule mod; VkPipeline pipe[3]; int tried; VkShaderModule cmod; VkPipeline cpipe[2]; int ctried;
+                VkShaderModule fmod, vmod; VkPipeline fpipe[3], vpipe; int ftried; VkcBuf *fbuf; } g_kf[2];   /* flash: fmod/fpipe the kernel, vmod/vpipe its operands' conversion, fbuf their f16 */
 #define KF (g_kf[g_kd])
 static void kf_shutdown(void) {
     for (int i = 0; i < 3; i++) if (KF.pipe[i]) vkDestroyPipeline(KC.dev, KF.pipe[i], NULL);
     for (int i = 0; i < 2; i++) if (KF.cpipe[i]) vkDestroyPipeline(KC.dev, KF.cpipe[i], NULL);
+    for (int i = 0; i < 3; i++) if (KF.fpipe[i]) vkDestroyPipeline(KC.dev, KF.fpipe[i], NULL);
+    if (KF.vpipe) vkDestroyPipeline(KC.dev, KF.vpipe, NULL);
+    if (KF.fmod) vkDestroyShaderModule(KC.dev, KF.fmod, NULL);
+    if (KF.vmod) vkDestroyShaderModule(KC.dev, KF.vmod, NULL);
+    if (KF.fbuf) vkc_free_here(KF.fbuf);
     if (KF.mod) vkDestroyShaderModule(KC.dev, KF.mod, NULL);
     if (KF.cmod) vkDestroyShaderModule(KC.dev, KF.cmod, NULL);
     memset(&KF, 0, sizeof KF);
@@ -3587,6 +3607,70 @@ int vkc_attn_full_coop(VkcBuf *qkv, VkcBuf *o, const VkcAttnFull *p) {
     return record(pipe, bd, 2, p, sizeof *p, (uint32_t)((p->S + 63) / 64), (uint32_t)p->H, 1);
 }
 int vkc_attn_full_coop_ready(int hd) { return vkc_ready() && kf_coop_pipe(hd) != VK_NULL_HANDLE; }
+
+/* The attention as one-pass flash attention (chain_attn_fa.comp), its operands first converted to f16 once
+ * (chain_attn_cvt.comp): Q scaled, K and V head-major and padded, a uint holding two halves. The kernel takes 16 rows a
+ * subgroup, 16 * (128 / subgroup) a workgroup. COLI_VK_ATTN_FA=0 leaves it off (the callers fall back to the coop kernel). */
+#define ATTN_FA_ROWS 64   /* the operands' row padding: a workgroup's rows at subgroups of 32 (64 at 16 * 4); a multiple of 16 * (128 / sg) */
+#define ATTN_FA_BC 64
+static size_t fa_shared(int hd, int sg) {   /* chain_attn_fa.comp's shared arrays, bytes */
+    int nsub = 128 / sg, kstr = hd / 8 + 1;
+    return (size_t)ATTN_FA_BC * kstr * 16 + (size_t)nsub * 16 * (ATTN_FA_BC + 4) * 4 + (size_t)nsub * 16 * (ATTN_FA_BC + 8) * 2 + (size_t)nsub * 16 * 4;
+}
+static VkPipeline kf_fa_pipe(int hd) {
+    int k = hd == 32 ? 0 : hd == 64 ? 1 : 2, sg = KC.core.coop_sg;
+    const char *e = getenv("COLI_VK_ATTN_FA");
+    if (e && *e == '0') return VK_NULL_HANDLE;
+    if (KC.core.integrated && !(e && *e == '1')) return VK_NULL_HANDLE;   /* unmeasured on integrated GPUs (the two-pass kernel lost to f32 on a 780M): COLI_VK_ATTN_FA=1 */
+    if (KF.fpipe[k]) return KF.fpipe[k];
+    if (sg < 16 || sg > 64 || 128 % sg || (hd != 32 && hd != 64 && hd != 128) || !KC.core.coop_sg) return VK_NULL_HANDLE;
+    if (kc_shared_limit() < fa_shared(hd, sg)) return VK_NULL_HANDLE;
+    if (!KF.fmod) {
+        if (KF.ftried) return VK_NULL_HANDLE;
+        KF.ftried = 1;
+        if (!(KF.fmod = load_module(KC.core.spv_path, "chain_attn_fa.spv")) || !(KF.vmod = load_module(KC.core.spv_path, "chain_attn_cvt.spv"))) {
+            if (KF.fmod) { vkDestroyShaderModule(KC.dev, KF.fmod, NULL); KF.fmod = VK_NULL_HANDLE; }
+            if (KF.vmod) { vkDestroyShaderModule(KC.dev, KF.vmod, NULL); KF.vmod = VK_NULL_HANDLE; }
+            return VK_NULL_HANDLE;
+        }
+        KF.vpipe = make_pipe(KF.vmod, NULL);
+        if (!KF.vpipe) return VK_NULL_HANDLE;
+    }
+    int32_t sv[2] = {hd, sg};
+    VkSpecializationMapEntry me[2] = {{0, 0, 4}, {1, 4, 4}};
+    VkSpecializationInfo si = {2, me, sizeof sv, sv};
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT rss = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT,
+        .requiredSubgroupSize = (uint32_t)sg};
+    VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .pNext = &rss,
+                  .flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT_EXT,
+                  .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = KF.fmod, .pName = "main",
+                  .pSpecializationInfo = &si}, .layout = KC.pl};
+    host_first();
+    if (chain_pipe(&ci, &KF.fpipe[k]) != VK_SUCCESS) KF.fpipe[k] = VK_NULL_HANDLE;
+    return KF.fpipe[k];
+}
+int vkc_attn_full_flash_ready(int hd) { return vkc_ready() && kf_fa_pipe(hd) != VK_NULL_HANDLE; }
+int vkc_attn_full_flash(VkcBuf *qkv, VkcBuf *o, const VkcAttnFull *p) {
+    if (!vkc_ready() || p->S < 1 || p->T < 1 || p->H < 1 || (int64_t)p->S > 65535LL * 64 || p->H > 65535) return 0;
+    VkPipeline pipe = kf_fa_pipe(p->hd);
+    if (!pipe) return 0;
+    const int sg = KC.core.coop_sg, br = 16 * (128 / sg), Sp = (p->S + ATTN_FA_ROWS - 1) / ATTN_FA_ROWS * ATTN_FA_ROWS,
+              Tp = (p->T + ATTN_FA_BC - 1) / ATTN_FA_BC * ATTN_FA_BC;
+    const size_t uints = (size_t)p->H * ((size_t)Sp + 2 * (size_t)Tp) * (size_t)p->hd / 2;
+    if (KC.core.ssbo_range && uints * 4 > KC.core.ssbo_range) return 0;
+    if (!vkc_reserve(&KF.fbuf, uints * 4, VKC_DEV)) return 0;
+    KC.kind = PK_ATTN;
+    struct { int S, T, H, hd, q_off, q_row, k_off, v_off, kv_row, Sp, Tp, pad; float qscale; } cv = {
+        p->S, p->T, p->H, p->hd, p->q_off, p->q_row, p->k_off, p->v_off, p->kv_row, Sp, Tp, 0, p->scale * 1.44269504088896340736f};
+    VkcBind b1[2] = {B(qkv, 0), B(KF.fbuf, 1)};
+    uint32_t gx, gy; grid(((uint64_t)uints / 4 + 255) / 256, &gx, &gy);
+    if (!record(KF.vpipe, b1, 2, &cv, sizeof cv, gx, gy, 1)) return 0;
+    struct { int S, T, H, Sp, Tp, o_off, o_row, pad; } fp = {p->S, p->T, p->H, Sp, Tp, p->o_off, p->o_row, 0};
+    VkcBind b2[2] = {B(KF.fbuf, 0), B(o, 1)};
+    return record(pipe, b2, 2, &fp, sizeof fp, (uint32_t)((p->S + br - 1) / br), (uint32_t)p->H, 1);
+}
 int vkc_attn_full_ready(void) {
     if (!vkc_ready()) return 0;
     kf_load();

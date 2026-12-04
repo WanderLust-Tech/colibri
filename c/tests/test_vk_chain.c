@@ -417,12 +417,16 @@ static void test_ew_gate(void) {
 /* A diffusion step's attention (vkc_attn_full, Qwen-Image's DiT): S query rows, each over
  * all T key rows, token-major in one buffer (q, then k and v at their offsets), heads of
  * hd; S and T away from the shader's tiles of 64. */
-static void test_attn_full_k(int S, int T, int H, int hd, int coop);
-static void test_attn_full(int S, int T, int H, int hd) { test_attn_full_k(S, T, H, hd, 0); }
-static void test_attn_full_k(int S, int T, int H, int hd, int coop) {
+/* kernel: 0 the f32 one, 1 the matrix units' two passes, 2 flash attention; qm multiplies Q and the later keys grow (scores wide enough
+ * that a row's maximum keeps moving by more than the flash kernel's threshold from block to block, which is what its accumulators' rescale is for) */
+static void test_attn_full_k(int S, int T, int H, int hd, int coop, float qm);
+static void test_attn_full(int S, int T, int H, int hd) { test_attn_full_k(S, T, H, hd, 0, 1.f); }
+static void test_attn_full_k(int S, int T, int H, int hd, int coop, float qm) {
     int D = H * hd, qrow = D + 8, kvrow = D + 24, qoff = 4, koff = qoff + S * qrow + 16, voff = koff + T * kvrow + 8;
     size_t n = (size_t)voff + (size_t)T * kvrow + 8;
     float *x = fvec(n, 1.f), scale = 1.f / sqrtf((float)hd);
+    for (int s = 0; s < S; s++) for (int c = 0; c < D; c++) x[qoff + (size_t)s * qrow + c] *= qm;
+    if (qm > 1.f) for (int t = 0; t < T; t++) for (int c = 0; c < D; c++) x[koff + (size_t)t * kvrow + c] *= 1.f + 3.f * t / T;
     float *ref = malloc((size_t)S * D * sizeof *ref);
     double *sc = malloc((size_t)T * sizeof *sc);
     for (int s = 0; s < S; s++) for (int h = 0; h < H; h++) {
@@ -441,11 +445,25 @@ static void test_attn_full_k(int S, int T, int H, int hd, int coop) {
     }
     VkcBuf *xb = up(x, n), *ob = vkc_buf(((size_t)S * D + 32) * 4, VKC_DOWN);
     VkcAttnFull p = {S, T, H, hd, qoff, qrow, koff, voff, kvrow, 32, D, scale};
-    vkc_begin(); int ok = coop ? vkc_attn_full_coop(xb, ob, &p) : vkc_attn_full(xb, ob, &p); ok = vkc_submit(1) && ok;
+    vkc_begin(); int ok = coop == 2 ? vkc_attn_full_flash(xb, ob, &p) : coop ? vkc_attn_full_coop(xb, ob, &p) : vkc_attn_full(xb, ob, &p); ok = vkc_submit(1) && ok;
     double e = relerr((float *)vkc_ptr(ob) + 32, ref, (size_t)S * D, 1e-3);
     /* the matrix units' operands are f16: a bound of f16's rounding */
-    CHECK(ok && e < (coop ? 4e-3 : 2e-5), "attn full%s S %d T %d H %d hd %d: err %.2e", coop ? " coop" : "", S, T, H, hd, e);
+    CHECK(ok && e < (coop ? (qm > 1.f ? 1.5e-2 : 4e-3) : 2e-5), "attn full%s S %d T %d H %d hd %d qm %g: err %.2e", coop == 2 ? " flash" : coop ? " coop" : "", S, T, H, hd, qm, e);
     vkc_free(xb); vkc_free(ob); free(x); free(ref); free(sc);
+}
+
+/* the rows a slice of a diffusion attention takes (vkc_attn_full_slice): an explicit budget is the chains' own sum, 0 is no slicing, and with none
+ * set a discrete GPU takes whole slices at a 4608-token step (the budget's rows were 64 on Windows, a grid of 24 workgroups) */
+static void test_attn_full_slice(void) {
+    setenv("COLI_VK_ATTN_SLICE", "4294967296", 1);
+    CHECK(vkc_attn_full_slice(4608, 4608, 24, 128) == 288, "slice rows at the 2^32 budget: %d", vkc_attn_full_slice(4608, 4608, 24, 128));
+    CHECK(vkc_attn_full_slice(100, 4608, 24, 128) == 100, "a short step is one slice");
+    CHECK(vkc_attn_full_slice(4608, 1000000, 64, 128) == 16, "a floor of 16 rows");
+    setenv("COLI_VK_ATTN_SLICE", "0", 1);
+    CHECK(vkc_attn_full_slice(4608, 4608, 24, 128) == 4608, "budget 0: no slicing");
+    unsetenv("COLI_VK_ATTN_SLICE");
+    int r = vkc_attn_full_slice(4608, 4608, 24, 128);
+    CHECK(r == 4608 || (r >= 16 && r % 16 == 0), "no budget set: %d rows", r);
 }
 
 /* MiMo's attention (vkc_attn_w): row s at pos = pos_base + s sees the positions
@@ -4191,6 +4209,46 @@ static void bench_xb(void) {
  * (COLI_VK_BENCH_ROWS, 467), L layers of experts of their own (COLI_VK_BENCH_L, 4) each
  * its own route, so the weights come from memory; COLI_VK_BENCH_FMTS "fmt gs" sets the format
  * (100 + a ggml type: a GGUF's blocks, random, for the time) */
+/* COLI_VK_CHAIN_BENCH=attn: a diffusion step's attention (vkc_attn_full) at a real shape, each kernel timed, the outputs
+ * compared with the f32 kernel's. COLI_VK_BENCH_ATTN="S T H hd" (default FLUX.2 klein 4B at 1024 x 1024: 4608 rows, 24 heads of 128). */
+static void bench_attn(void) {
+    int S = 4608, T = 4608, H = 24, hd = 128;
+    const char *e = getenv("COLI_VK_BENCH_ATTN");
+    if (e && *e) sscanf(e, "%d %d %d %d", &S, &T, &H, &hd);
+    int D = H * hd, qrow = 3 * D, qoff = 0, koff = D, voff = 2 * D;
+    size_t n = (size_t)T * qrow;
+    if ((size_t)S > (size_t)T) n = (size_t)S * qrow;
+    float *x = fvec(n, 1.f), scale = 1.f / sqrtf((float)hd);
+    VkcBuf *xb = up(x, n), *ob[4];
+    VkcAttnFull p = {S, T, H, hd, qoff, qrow, koff, voff, qrow, 0, D, scale};
+    const char *names[4] = {"f32", "coop (two passes)", "flash", "?"};
+    double flops = 4.0 * S * (double)T * H * hd;
+    float *first = NULL;
+    for (int k = 0; k < 3; k++) {
+        ob[k] = vkc_buf((size_t)S * D * 4, VKC_DEV);     /* the engines' own: device memory, not the host's across the bus */
+        int ready = k == 0 ? vkc_attn_full_ready() : k == 1 ? vkc_attn_full_coop_ready(hd) : vkc_attn_full_flash_ready(hd);
+        if (!ready) { printf("  %-18s not here\n", names[k]); continue; }
+        double best = 1e9;
+        for (int r = 0; r < 4; r++) {
+            double t0 = bnow();
+            vkc_begin();
+            int ok = k == 0 ? vkc_attn_full(xb, ob[k], &p) : k == 1 ? vkc_attn_full_coop(xb, ob[k], &p) : vkc_attn_full_flash(xb, ob[k], &p);
+            ok = vkc_submit(1) && ok;
+            double dt = bnow() - t0;
+            if (!ok) { printf("  %-18s failed\n", names[k]); break; }
+            if (r > 0 && dt < best) best = dt;     /* the first run makes the pipeline */
+        }
+        double err = 0;
+        float *o = malloc((size_t)S * D * 4);
+        if (!vkc_read(ob[k], 0, o, (size_t)S * D * 4)) { printf("  %-18s read failed\n", names[k]); free(o); continue; }
+        if (!first) { first = o; o = NULL; }
+        else err = relerr(o, first, (size_t)S * D, 1e-3);
+        free(o);
+        printf("  %-18s %8.1f ms  %6.2f TFLOP/s   (vs f32: rel %.2e)\n", names[k], best * 1e3, flops / best / 1e12, err);
+    }
+    printf("attention S %d T %d H %d hd %d: %.1f GFLOP\n", S, T, H, hd, flops / 1e9);
+}
+
 static void bench_rows(void) {
     int D = 2048, I = 512, E = 256, K = 8, S = 467, L = 4, fmt = 4, gs = 64;
     const char *re = getenv("COLI_VK_BENCH_ROWS"), *le = getenv("COLI_VK_BENCH_L"), *fe = getenv("COLI_VK_BENCH_FMTS");
@@ -4493,6 +4551,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(getenv("COLI_VK_CHAIN_BENCH"), "dsv4")) bench_dsv4();
         else if (!strcmp(getenv("COLI_VK_CHAIN_BENCH"), "mla")) bench_mla();
         else if (!strcmp(getenv("COLI_VK_CHAIN_BENCH"), "rows")) bench_rows();
+        else if (!strcmp(getenv("COLI_VK_CHAIN_BENCH"), "attn")) bench_attn();
         else if (!strcmp(getenv("COLI_VK_CHAIN_BENCH"), "kda")) bench_kda();
         else if (!strcmp(getenv("COLI_VK_CHAIN_BENCH"), "route")) bench_route();
         else if (!strcmp(getenv("COLI_VK_CHAIN_BENCH"), "adec")) bench_adec();
@@ -5009,12 +5068,20 @@ int main(int argc, char **argv) {
     setenv("COLI_VK_SHARED_LIMIT", "65536", 1);
     test_attn_full(5, 9, 2, 32); test_attn_full(64, 64, 1, 128); test_attn_full(130, 200, 3, 128);
     test_attn_full(70, 129, 2, 64); test_attn_full(1, 300, 4, 128);
+    test_attn_full_slice();
     printf("attn full done\n");
     if (vkc_attn_full_coop_ready(128)) {   /* on the matrix units, where the device has them */
-        test_attn_full_k(64, 64, 1, 128, 1); test_attn_full_k(130, 200, 3, 128, 1);
-        test_attn_full_k(70, 129, 2, 64, 1); test_attn_full_k(1, 300, 4, 128, 1);
+        test_attn_full_k(64, 64, 1, 128, 1, 1.f); test_attn_full_k(130, 200, 3, 128, 1, 1.f);
+        test_attn_full_k(70, 129, 2, 64, 1, 1.f); test_attn_full_k(1, 300, 4, 128, 1, 1.f);
         printf("attn full coop done\n");
     } else printf("attn full coop: no matrix units here\n");
+    if (vkc_attn_full_flash_ready(128)) {   /* flash attention: partial row groups, a partial last key block, one key block, both head dims, and scores that move the maximum */
+        test_attn_full_k(64, 64, 1, 128, 2, 1.f); test_attn_full_k(130, 200, 3, 128, 2, 1.f); test_attn_full_k(70, 129, 2, 64, 2, 1.f);
+        test_attn_full_k(1, 300, 4, 128, 2, 1.f); test_attn_full_k(5, 9, 2, 64, 2, 1.f); test_attn_full_k(257, 513, 2, 128, 2, 1.f);
+        test_attn_full_k(70, 200, 3, 32, 2, 1.f); test_attn_full_k(33, 400, 2, 32, 2, 12.f);
+        test_attn_full_k(130, 700, 2, 128, 2, 12.f); test_attn_full_k(65, 1100, 2, 64, 2, 12.f); test_attn_full_k(64, 640, 1, 128, 2, 30.f);
+        printf("attn full flash done\n");
+    } else printf("attn full flash: no matrix units here\n");
     test_ew_gate();
     test_vae_ops(5, 7, 3, 0, 0, 5); test_vae_ops(5, 7, 3, 1, 3, 4); test_vae_ops(4, 4, 16, 1, 0, 8);
     printf("vae ops done\n");

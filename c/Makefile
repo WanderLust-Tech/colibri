@@ -839,6 +839,9 @@ VK_SPV   += shaders/chain_attn512.spv
 # a diffusion step's attention, every query row over every key row (made on first use;
 # qwenimage_chain.h)
 VK_SPV   += shaders/chain_attn_full.spv shaders/chain_attn_coop.spv
+# the same as flash attention on the matrix units, and its operands' conversion to f16 (made on first use; the default of the Z-Image,
+# Qwen-Image and FLUX.2 chains where the device has the units)
+VK_SPV   += shaders/chain_attn_fa.spv shaders/chain_attn_cvt.spv
 # Qwen-Image's VAE decoder: a band's 3x3 taps and the DupUp3D shortcut (made on first use)
 VK_SPV   += shaders/chain_vae.spv
 # Qwen3-TTS's codec vocoder: causal-conv taps, SnakeBeta, the transposed conv's overlap-add (made on first use)

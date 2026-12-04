@@ -175,7 +175,8 @@ int  vkc_attn_part_chunks(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, const Vk
 typedef struct { int n, d, nz, a_off, a_z, sa_off, sa_z, o_off, so_off; } VkcKvsJoin;
 int  vkc_kvs_join(VkcBuf *parts, VkcBuf *out, const VkcKvsJoin *p);
 int  vkc_attn_flash_rows(void);   /* COLI_VK_CHAIN_FLASH: rows from which chain_attn_flash runs (0 = never) */
-long long vkc_attn_slice_budget(void);   /* COLI_VK_ATTN_SLICE below: rows x positions x width a submission (0 = never) */
+long long vkc_attn_slice_budget(void);
+int vkc_attn_full_slice(int S, int T, int H, int hd);   /* rows a slice of a diffusion attention takes (S: whole) */   /* COLI_VK_ATTN_SLICE below: rows x positions x width a submission (0 = never) */
 /* The attention ops (vkc_attn, vkc_attn_w, vkc_mla_core, vkc_relattn) whose rows x positions
  * x heads x head dim pass COLI_VK_ATTN_SLICE (2^32; 0 = never) record their rows in slices,
  * each ending its frame (submitted, not waited for) and the next in a new one: no single
@@ -899,6 +900,11 @@ int vkc_attn_full_ready(void);
  * 1e-3. 0: not on this device (nothing recorded). */
 int vkc_attn_full_coop(VkcBuf *qkv, VkcBuf *o, const VkcAttnFull *p);
 int vkc_attn_full_coop_ready(int hd);
+/* The same as one-pass flash attention on the matrix units (chain_attn_fa.comp; its Q, K and V are first written as f16 by
+ * chain_attn_cvt.comp into a scratch buffer of the chain's): the f32 path's result to f16's rounding (about 1e-3), hd 64 or
+ * 128 (32 too). COLI_VK_ATTN_FA=0: not here; an integrated GPU: not here unless COLI_VK_ATTN_FA=1. 0: not on this device (nothing recorded). */
+int vkc_attn_full_flash(VkcBuf *qkv, VkcBuf *o, const VkcAttnFull *p);
+int vkc_attn_full_flash_ready(int hd);
 
 /* chain_vae.comp: Qwen-Image's VAE decoder (qwenimage_vae_vk.h), the two steps of its
  * convolutions that are not a GEMM; maps channel-last [H][W][C]. mode 0: the 3x3 taps of

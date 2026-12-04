@@ -85,6 +85,13 @@ residuals) runs on the device, and the image rows come back. The two refiner blo
 stay on the CPU. `COLI_VK_CHAIN=0` keeps the blocks off the chain; a device that is lost mid-run hands the step back
 to the CPU.
 
+The attention is flash attention on the matrix units where the device has them (`chain_attn_fa.comp`, f16 operands; a discrete GPU
+only: an integrated one keeps the f32 kernel unless `COLI_VK_ATTN_FA=1`); `COLI_VK_ZI_ATTN=f32` keeps the f32 kernel. On an RTX 5090 at
+1024x1024 (4160 rows, 30 heads of 128) a step went from 2.65 s to 2.0 s, the 8 denoising steps from 22.9 s to 17.8 s, and the picture is
+59 dB from the f32 one (at most 42 of 255 on 0.15% of the pixels). The rest of a step is the matrix products. A build of the tree between
+2026-11-27 (a0f043c2, the Windows slice default of 2^30) and this one took 4.9 s a step, the attention being cut into 64-row slices
+(`vkc_attn_full_slice` now lets a discrete GPU take a step's attention whole).
+
 ## How it is checked
 
 `tools/zimage_ref.py` runs the real pipeline in diffusers and saves what the engine has to reproduce: the prompt's

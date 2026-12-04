@@ -195,16 +195,17 @@ static int fc_buffers(Dit *d, int N, int Nt, int Nl, int Ni) {
  * picture's attention is seconds a block on an integrated GPU, past a driver's job timeout. */
 static int fc_attn(const Dit *d, int N, size_t KO, size_t VO) {
     int D = d->dim, H = d->heads, hd = d->hd;
-    long long b = vkc_attn_slice_budget(), per = (long long)N * H * hd;
-    int rr = b > 0 ? (int)(b / per / 16 * 16) : N;
-    if (rr < 16) rr = 16;
-    /* FLUX2_ATTN=coop: the attention on the matrix units (f16 inputs, the f32 path's result to about 1e-3) */
+    int rr = vkc_attn_full_slice(N, N, H, hd);
+    /* the attention on the matrix units where the device has them: flash attention (chain_attn_fa.comp), or with FLUX2_ATTN=coop the two-pass
+     * kernel; FLUX2_ATTN=f32 keeps the f32 kernel. Their operands are f16, the f32 path's result to about 1e-3 (less than the weights' own rounding). */
     const char *ae = getenv("FLUX2_ATTN");
-    int coop = ae && !strcmp(ae, "coop") && vkc_attn_full_coop_ready(hd), ok = 1;
+    int kind = 0, ok = 1;                  /* 0 the f32 kernel, 1 the two-pass matrix kernel, 2 flash */
+    if (!(ae && !strcmp(ae, "f32"))) kind = ae && !strcmp(ae, "coop") ? vkc_attn_full_coop_ready(hd) : 2 * vkc_attn_full_flash_ready(hd);
     for (int r0 = 0; ok && r0 < N; r0 += rr) {
         int n = N - r0 < rr ? N - r0 : rr;
         VkcAttnFull f = {n, N, H, hd, r0 * D, D, (int)KO, (int)VO, D, r0 * D, D, 1.f / sqrtf((float)hd)};
-        ok = coop ? vkc_attn_full_coop(g_fc.qkv, g_fc.a, &f) : vkc_attn_full(g_fc.qkv, g_fc.a, &f);
+        ok = (kind == 2 && vkc_attn_full_flash(g_fc.qkv, g_fc.a, &f)) || (kind == 1 && vkc_attn_full_coop(g_fc.qkv, g_fc.a, &f)) ||
+             vkc_attn_full(g_fc.qkv, g_fc.a, &f);   /* a kernel that declines (a scratch too big for the device) records nothing: the f32 one takes the slice */
         ok = ok && (r0 + rr >= N || (vkc_submit(0) && vkc_begin()));
     }
     return ok;

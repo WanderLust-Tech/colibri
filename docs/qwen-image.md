@@ -391,12 +391,16 @@ every block costs 0.3 s on a 512x512 step (5.64 s against 5.35); a discrete card
 moves them over PCIe, about 6.5 GB a step. With blocks streamed, the VAE decodes on
 the CPU.
 
-`COLI_VK_QI_ATTN=coop` runs the attention on the device's matrix units (tensor
-cores, WMMA, XMX; cooperative matrices at subgroups of 32 or 64) with int8 weights:
-f16 operands, the result the f32 attention's to about one part in a thousand. It is
-off by default because on the 780M it is slower (a 1024x1024 step's attention 32.5 s
-against 17.9): RDNA3's matrix units are only twice its f32 rate. A card whose matrix
-units outrun its f32 by more may gain; that has not been measured.
+With int8 weights the attention runs on the device's matrix units (tensor cores, WMMA, XMX; cooperative
+matrices at subgroups of 32 or 64) as flash attention (`chain_attn_fa.comp`: one pass over the keys,
+f16 operands, the result the f32 attention's to a few parts in ten thousand) on a discrete GPU;
+`COLI_VK_QI_ATTN=f32` keeps the f32 kernel, `COLI_VK_QI_ATTN=coop` the older two-pass matrix kernel. An
+integrated GPU keeps the f32 kernel unless `COLI_VK_ATTN_FA=1`: the two-pass kernel was slower on the 780M
+(a 1024x1024 step's attention 32.5 s against 17.9: RDNA3's matrix units are only twice its f32 rate), and the
+one-pass kernel has not been measured there. On an RTX 5090, 1024x1024, a step went from 1.68 s to 0.97 s (the 4
+denoising steps from 6.8 s to 3.9 s) and the picture is 66 dB from the f32 one (at most 1 of 255). The attention is
+no longer cut into 64-row slices on a discrete GPU (`vkc_attn_full_slice`); a build between 2026-11-27 and this
+change, with the Windows slice default of 2^30, took 4.8 s a step.
 
 Measured on a Radeon 780M (an integrated GPU sharing the RAM of the 8-core Zen 4
 above), 8 steps:
