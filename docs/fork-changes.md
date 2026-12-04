@@ -1013,7 +1013,9 @@ reading ran at 87 tok/s. The Qwen engine had put its experts into the same frame
   trained prompt for a mode and a length; 6 tests of the prompts, the whole web suite 422 passing, seen in both themes against the live router.
 - **The tower on the card** (`joycaption_vis.h`): the SigLIP tower and the projector as one chain from the decision engines' encoder ops; a picture 0.04 s against 1.1 s on
   the CPU, rows agreeing to 3e-6 on the real model and to 5e-7 against transformers on the tiny one; 13 mutations (two equivalent survivors).
-- Open: the chain's last factor of two (12.6 ms a token against a floor of 5), JSON mode
+- **Decode profiled** (`COLI_VK_CHAIN_PROF`): the attention was 43% of the chain's device time (one workgroup a head); `COLI_VK_ATTN_DEC=2`, set by default in
+  `joycaption.c` as in Gemma 4's engine, cuts it from 734 to 251 ms, 79 to 123 tokens a second, the caption unchanged (local main, not pushed or deployed).
+- Open: the chain's last factor of 1.6 (8 ms a token against a floor of 5), JSON mode
   and tools, several pictures.
 
 ### 2.45 FLUX.2 klein (local main, 2026-12-03; not pushed, not deployed)

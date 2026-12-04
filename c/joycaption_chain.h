@@ -241,4 +241,5 @@ static void jcc_report(void){
     VkcStats st; vkc_stats(&st);
     fprintf(stderr, "[VK] joycaption chain: %llu steps (%.2f s on the device), %llu mirror uploads, %llu declined, %llu frames, %.1f MiB on the device\n",
             g_jc.steps, g_jc.wait_s, g_jc.uploads, g_jc.declined, st.frames, st.dev_bytes / 1048576.0);
+    vkc_prof_print();   /* COLI_VK_CHAIN_PROF=1 or 2: where the device time goes */
 }

@@ -1204,6 +1204,9 @@ static void vk_init(void){
 
 int main(int argc, char **argv){
     coli_omp_tune_threads("joycaption");
+    /* a decode's attention over the context in blocks of positions (chain_attn_dec; it strides the position-major caches): 734 ms of a 200-token
+     * caption's attention to 251, 79 to 126 tokens a second, the same words */
+    if (!getenv("COLI_VK_ATTN_DEC")) setenv("COLI_VK_ATTN_DEC", "2", 0);
     const char *snap = getenv("SNAP"), *ref = NULL, *pic = NULL, *prompt = NULL, *tokfile = NULL, *visdiff = NULL;
     int ntok = 128;
     for (int i = 1; i < argc; i++) {

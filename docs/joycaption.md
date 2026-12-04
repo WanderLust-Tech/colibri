@@ -14,7 +14,7 @@ can use it, and a caption can be sent on to Z-Image or Qwen-Image as a prompt.
 | licence | Llama 3.1 Community License (attribution and the acceptable-use policy apply); not gated on Hugging Face |
 | picture | any size, squashed to 384 x 384 (no crop, no padding); 27 x 27 = 729 tokens |
 | context | 131072 in the checkpoint; the engine's default is 8192 (`CTX`) |
-| speed (RTX 5090) | a picture and a 787-token prompt read in 2.4 s from a cold start (the weights go up), the tower 0.04 s of it, then 79 tokens a second; 21 before the decode chain, 5.6 s for the prompt |
+| speed (RTX 5090) | a picture and a 787-token prompt read in 2.4 s from a cold start (the weights go up), the tower 0.04 s of it, then 123 tokens a second; 21 before the decode chain, 5.6 s for the prompt |
 | speed (CPU, 8 performance cores) | 15 s for the same prompt, 2.6 tokens a second |
 
 ## Using it
@@ -148,8 +148,11 @@ tokens reused (`usage.prompt_tokens_details.cached_tokens`): the picture's rows 
 
 ## Not done
 
-- The decode runs at 79 tokens a second, 12.6 ms a token: the weights are 8.5 GB and the card reads 1.8 TB a second, so about 5 ms is the
-  floor; the gap is the step's many small submissions and the attention's per-head work (`COLI_VK_CHAIN_PROF=1` would say where).
+- The decode runs at 123 tokens a second, 8 ms a token: the weights are 8.5 GB and the card reads 1.8 TB a second, so about 5 ms is the
+  floor. `COLI_VK_CHAIN_PROF=1` said where the time went: at 79 tokens a second the attention was 734 of 1,690 ms of device time (211 us a call, one workgroup per
+  head walking the positions), the int8 GEMVs 586 and the prompt's GEMMs 264. The engine now sets `COLI_VK_ATTN_DEC=2` (the decode attention in blocks of
+  positions, Gemma 4's), which takes the attention to 251 ms with the same caption word for word; what is left is the GEMVs, the head matmul (about 0.5 ms a token)
+  and the many small submissions.
 - No grammar (JSON mode), no tools, no logprobs, no batching of conversations in one decode step (several `KV_SLOTS` take turns).
 - One picture per conversation; the context window is f32 keys and values (2 GB at 8192 tokens).
 - No float32 reference of the 8.5B (it needs 34 GB of RAM): the real model is held to a bf16 `transformers` run and the tiny one to float32.
