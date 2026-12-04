@@ -50,6 +50,7 @@ the clone that serves port 8000):
 | `context_length` on the model card | `26af52c9` | yes | yes | yes (2026-11-10): `gemma4.exe` and `qwen36.exe` relinked, router restarted |
 | Z-Image-Turbo (text to picture) | `feat/zimage` | yes (`6a506de9`) | yes | yes (2026-11-18), 2.21 |
 | FLUX.2 klein 9B and 4B (text to picture and editing with reference pictures) | local main (2026-12-03) | yes (`0174bb79`) | yes | yes (2026-12-03: text to picture, then editing); both models uninstalled the same day (the user found the pictures mundane), the code stays, 2.45 |
+| Qwen-Image's prompt prefix on the chain (`qic_prefix_run`, an edit's prefix 8.5-10.9 s to 1.1 s) | local `main` (2026-12-04) | no | no | no, 2.52 |
 | Z-Image's noise refiner on the chain (`zimage_chain.h`, steps 2.03 s to 0.89 s) | local `main` (2026-12-04) | no | no | no, 2.51 |
 | Z-Image's VAE decoder on the device (`zimage_vae_vk.h`) | local `main` (2026-12-03) | no | no | no, 2.49 |
 | Flash attention for Z-Image, Qwen-Image and FLUX.2 (`chain_attn_fa.comp`), and whole attention slices on a discrete GPU | `main` (2026-12-03) | yes (`32003785`) | yes | yes (2026-12-03): `vk_chain.o`, `zimage.exe`, `qwenimage.exe`, `flux2.exe` rebuilt (backups `.prev-flash`), router restarted, 2.48 |
@@ -910,6 +911,21 @@ Responses API to chat completions, which is all Codex speaks; the fork's `coli l
 - **Held**: the tiny oracle's VAE stage on the card agrees with diffusers to 7e-7 (the CPU: 8e-7), the 12 serve tests pass with and without a card, 11 mutations of the device
   decoder caught (the shift, a mid resnet, the mid attention, a shortcut, the SiLU of the last norm, a bias, an up block's resnets, the upsample, the groups, the shortcut's bias,
   the channel order).
+
+### 2.52 Qwen-Image's prompt prefix on the chain (`main`, 2026-12-04; local, not pushed, not deployed)
+
+- **Found by timing**: through the router a 768x768 edit took 32 to 34 s, 27 s of it in the encode stage; stage timings (`edit encode:` lines, new) split that into the vision tower 3.4 s, the text encoder
+  6.4 s, the VAE encoder 2 s and the reference prefix through the DiT 8.5 to 10.9 s: `dit_prefix_run` ran 32 blocks over 2336 rows on the CPU, with f32 CPU attention, where a denoising step over
+  the same rows costs 0.54 s on the chain. (The "31 s CPU vision encoder" in earlier notes was wrong.)
+- **`qic_prefix_run`** (`qwenimage_chain.h`): the prefix's blocks on the device. The masked attention: rows of one reference picture share a key range (up to the picture's end), so they are one
+  `vkc_attn_full_flash` call per picture; the other rows are causal and go through `vkc_enc_attn`'s per-row ranges in a single call whose picture rows have an empty range. Keys and values go to the
+  steps' device buffers (`pk`/`pv`, so the first step uploads nothing) and back to the host's `Prefix` (keys in the CPU's rotary order). Declines on streamed blocks, a head or row its ops do not take,
+  or any failure (the CPU runs the prefix). `COLI_VK_QI_PREFIX=cpu` keeps it on the CPU; `COLI_VK_QI_STEP=cpu` is a debug switch that runs the steps on the CPU from the host's copy.
+- **Measured** (RTX 5090, 768x768 edit of a 1024 picture, 8 steps, run directly): prefix 8.5-10.9 s to 1.14 s (3.0 s the first time), warm edit 25.7 s to 18.1 s, first step 0.87-1.36 s to 0.54 s.
+  The picture is 68.8 dB from the CPU-prefix one (at most 1 of 255). Held: the tiny edit oracle (3 cases: one picture, text between two, two adjacent) and the t2i oracle on the card at about 1e-6, the same as
+  the CPU's; the edit oracle with the steps on the CPU, with blocks streamed, and the CPU-only build; 14 serve tests with and without a card; 12 of 12 mutations (one key too few or too many, the causal
+  rows or the picture blocks not attended, the mask dropped, a wrong modulation, keys not rotated or from the values' place, the host's keys in the device's order, the host's values the keys, the previous
+  block's keys, rotations not uploaded) caught, the host-copy ones only with the steps on the CPU.
 
 ### 2.51 Z-Image's noise refiner on the chain (`main`, 2026-12-04)
 

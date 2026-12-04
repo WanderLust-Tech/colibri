@@ -33,6 +33,14 @@
  * step the chain does not take: on the CPU), so nothing asks the device for more than it
  * has, and the VAE decodes on the CPU.
  *
+ * The prompt's keys and values (dit_prefix_run: an edit's prefix is the prompt and the reference pictures' rows, 2336 rows at
+ * 768x768, 60 blocks) are computed on the device too, by qic_prefix_run: the same block over L rows at t = 0, the keys and values
+ * written to the device buffers the steps read (so the first step uploads nothing) and read back to the host's Prefix (the CPU
+ * step and the oracle read it). The attention is masked: a row sees the keys up to qlim[row]. The rows of a reference picture all
+ * see the same range (up to the end of their picture), so each picture's rows are one flash-attention call; the text rows are
+ * causal, one range each, and go through the per-row-range attention (chain_enc.comp) in a single call whose other rows have an
+ * empty range. COLI_VK_QI_PREFIX=cpu keeps the prefix on the CPU.
+ *
  * Declines (the CPU's path runs, its matrices on the device one by one as before):
  * COLI_VK_CHAIN off, a matrix the device does not take, the device's memory refusing a
  * buffer. A device lost in a step: the step runs again on the CPU, and the CPU runs from
@@ -251,6 +259,7 @@ static int qic_attn(const VkcEncAttn *at, int N, int L) {
 /* One denoising step on the device: out[N][in_ch]. 0: not taken (the CPU runs it). */
 static int qic_forward(Dit *d, const Prefix *p, DitStep *s, const float *lat, float t, float *out) {
     if (g_qic_on <= 0 || g_qic.failed || vkc_lost()) return 0;
+    { const char *se = getenv("COLI_VK_QI_STEP"); if (se && !strcmp(se, "cpu")) return 0; }   /* a debug switch: the steps on the CPU, from the host's copy of the prefix */
     if (!g_qic.ok && !qic_setup(d)) return 0;
     int N = s->N, L = p->L, D = d->dim, H = d->heads, hd = d->hd, M = d->mlp, C = d->in_ch;
     if (hd > 128 || D > 4096 || hd % 2) { qic_off("a head or a row its ops do not take"); return 0; }
@@ -328,6 +337,148 @@ static int qic_forward(Dit *d, const Prefix *p, DitStep *s, const float *lat, fl
     memcpy(out, vkc_ptr(g_qic.predd), (size_t)N * C * 4);
     g_qic.steps++;
     if (g_prof) g_t_lin += now_s() - t0;   /* the whole step: the device does not split its time */
+    return 1;
+}
+
+/* ---- the prompt's prefix on the device ------------------------------------------------------------------ */
+
+/* The prefix's own buffers, made for a prefix and freed after it (the keys and values it leaves are the per-block ones, g_qic.pk and pv). */
+typedef struct { VkcBuf *x, *h, *a, *g, *u, *qkv, *cs, *rng; } QiPfx;
+static QiPfx g_qip;
+static void qic_pfx_free(void) {
+    VkcBuf **b[8] = {&g_qip.x, &g_qip.h, &g_qip.a, &g_qip.g, &g_qip.u, &g_qip.qkv, &g_qip.cs, &g_qip.rng};
+    for (int i = 0; i < 8; i++) if (*b[i]) { vkc_free(*b[i]); *b[i] = NULL; }
+}
+
+/* Rows [s, s + n) of the prefix's attention, every row over keys 0 .. T-1 (one range): flash attention, or the matrix-unit or f32
+ * kernels the steps would take. 0: no kernel takes it (nothing was recorded). */
+static int qic_pattn(const Dit *d, int L, int s, int n, int T) {
+    int D = d->dim, H = d->heads, hd = d->hd;
+    int flash = g_qic.flash_attn && vkc_attn_full_flash_ready(hd);
+    int coop = !flash && g_qic.coop_attn && vkc_attn_full_coop_ready(hd);
+    int full = (hd == 32 || hd == 64 || hd == 128) && vkc_attn_full_ready();
+    if (!flash && !coop && !full) return 0;
+    int rr = vkc_attn_full_slice(n, T, H, hd), ok = 1;
+    for (int r0 = 0; ok && r0 < n; r0 += rr) {
+        int m = n - r0 < rr ? n - r0 : rr;
+        VkcAttnFull f = {m, T, H, hd, (s + r0) * D, D, L * D, 2 * L * D, D, (s + r0) * D, D, 1.f / sqrtf((float)hd)};
+        ok = (flash && vkc_attn_full_flash(g_qip.qkv, g_qip.a, &f)) || (coop && vkc_attn_full_coop(g_qip.qkv, g_qip.a, &f)) ||
+             (full && vkc_attn_full(g_qip.qkv, g_qip.a, &f));
+        ok = ok && (r0 + rr >= n || (vkc_submit(0) && vkc_begin()));
+    }
+    return ok;
+}
+
+/* dit_prefix_run's blocks on the device: x[L][D] the embedded rows (the CPU's), cs/sn their rotations [L][hd/2], qlim each row's count
+ * of visible keys (NULL: causal). On success p->K[l], p->V[l] hold every block's keys (the CPU's order) and values, the device holds
+ * the same for the steps, and 1 is returned; 0: not taken, p->K and p->V empty (the CPU runs the blocks). */
+static int qic_prefix_run(Dit *d, const float *x, int L, const int *qlim, const float *cs, const float *sn, Prefix *p) {
+    const char *pe = getenv("COLI_VK_QI_PREFIX");
+    if ((pe && !strcmp(pe, "cpu")) || g_qic_on <= 0 || g_qic.failed || g_qic.streamed || vkc_lost()) return 0;
+    if (!g_qic.ok && !qic_setup(d)) return 0;
+    int D = d->dim, H = d->heads, hd = d->hd, M = d->mlp, half = hd / 2, nl = d->layers;
+    if (hd > 128 || D > 4096 || hd % 2 || L < 1) return 0;
+    /* the ranges: rows in a run of two or more with the same limit are one flash call over that many keys; every other row is causal
+     * (its own range 0 .. limit - 1) and goes through the per-row-range kernel, which leaves the flash rows' ranges empty */
+    int *lim = malloc((size_t)L * sizeof(int)), nseg = 0, ncausal = 0;
+    int (*seg)[3] = malloc(sizeof(int[3]) * (size_t)L);   /* start, rows, keys */
+    if (!lim || !seg) { free(lim); free(seg); return 0; }
+    for (int t = 0; t < L; t++) lim[t] = qlim ? qlim[t] : t + 1;
+    for (int t = 0, e; t < L; t = e) {
+        for (e = t + 1; e < L && lim[e] == lim[t]; e++) ;
+        if (e - t >= 2) { seg[nseg][0] = t; seg[nseg][1] = e - t; seg[nseg][2] = lim[t]; nseg++; }
+        else ncausal++;
+    }
+    int ok = (ncausal == 0 || vkc_enc_ready());
+    size_t Ld = (size_t)L * D, KO = Ld, VO = 2 * Ld;
+    ok = ok && vkc_reserve(&g_qip.x, Ld * 4, VKC_DEV) && vkc_reserve(&g_qip.h, Ld * 4, VKC_DEV) && vkc_reserve(&g_qip.a, Ld * 4, VKC_DEV) &&
+         vkc_reserve(&g_qip.g, (size_t)L * M * 4, VKC_DEV) && vkc_reserve(&g_qip.u, (size_t)L * M * 4, VKC_DEV) &&
+         vkc_reserve(&g_qip.qkv, 3 * Ld * 4, VKC_DEV) && vkc_reserve(&g_qip.cs, (size_t)L * hd * 4, VKC_UP) &&
+         vkc_reserve(&g_qip.rng, (size_t)L * 2 * 4, VKC_UP);
+    for (int l = 0; ok && l < nl; l++) ok = vkc_reserve(&g_qic.pk[l], Ld * 4, VKC_DEV) && vkc_reserve(&g_qic.pv[l], Ld * 4, VKC_DEV);
+    if (!ok) { qic_pfx_free(); free(lim); free(seg); return 0; }
+    {
+        float *c = vkc_ptr(g_qip.cs); int32_t *rg = vkc_ptr(g_qip.rng);
+        for (int r = 0; r < L; r++) {
+            for (int j = 0; j < half; j++) { c[(size_t)r * hd + 2 * j] = cs[(size_t)r * half + j]; c[(size_t)r * hd + 2 * j + 1] = sn[(size_t)r * half + j]; }
+            rg[2 * r] = 0; rg[2 * r + 1] = lim[r] - 1;
+        }
+        for (int i = 0; i < nseg; i++)
+            for (int r = seg[i][0]; r < seg[i][0] + seg[i][1]; r++) { rg[2 * r] = 1; rg[2 * r + 1] = 0; }
+    }
+    float *mod = fmalloc(4 * (size_t)D), *outs = fmalloc(D), *mv = vkc_ptr(g_qic.mod);
+    dit_modulation(d, 0.f, mod, outs);
+    for (int i = 0; i < D; i++) {
+        mv[i] = 1.f + mod[i]; mv[D + i] = tanhf(mod[D + i]);
+        mv[2 * D + i] = 1.f + mod[2 * D + i]; mv[3 * D + i] = tanhf(mod[3 * D + i]);
+        mv[4 * D + i] = 1.f + outs[i];
+    }
+    free(mod); free(outs);
+    VkcEncNorm n1 = {0, L, D, 0, D, 0, 0, 0, D, 0, -1, 0, d->eps}, n2 = n1;
+    n2.w_off = 2 * D;
+    VkcEw g1 = {VKC_EW_GATE_ADD, L * D, D, 1, 0, 0, 0, 0, 0, 0, D, 1.f}, g2 = g1;
+    g2.e_off = 3 * D;
+    VkcEw sw = {VKC_EW_SWIGLU, L * M, M, 1, 0, 0, 0, 0, 0, 0, 0, 1.f};
+    VkcMlaRow rq = {L * H, H, hd, hd, VKC_ROPE_INTERLEAVED, 0, D, hd, 0, D, hd, 0, hd, 0, 0, 0, 0.f}, rk = rq;
+    rk.x_off = rk.y_off = (int)KO;
+    VkcEncAttn at = {5, L, H, hd, 0, (int)KO, (int)VO, D, 0, D, 0, 0, 0, 0, 0, 1.f / sqrtf((float)hd), 0};
+    ok = vkc_begin() && vkc_write(g_qip.x, 0, x, Ld * 4);
+    for (int l = 0; ok && l < nl; l++) {
+        DitBlock *B = &d->B[l];
+        VkcNorm nq = {L * H, hd, H, 0, D, hd, 0, D, hd, l * 2 * hd, 0, 0, d->eps, 1.f}, nk = nq;
+        nk.x_off = nk.y_off = (int)KO; nk.w_off = l * 2 * hd + hd;
+        ok = vkc_enc_norm(g_qip.x, NULL, g_qic.mod, g_qip.h, &n1) &&
+             vkc_matmul(qic_tensor(&B->q), g_qip.h, 0, g_qip.qkv, 0, L) &&
+             vkc_matmul(qic_tensor(&B->k), g_qip.h, 0, g_qip.qkv, KO, L) &&
+             vkc_matmul(qic_tensor(&B->v), g_qip.h, 0, g_qip.qkv, VO, L) &&
+             vkc_norm(g_qip.qkv, g_qic.prm, g_qip.qkv, &nq) && vkc_norm(g_qip.qkv, g_qic.prm, g_qip.qkv, &nk) &&
+             vkc_mla_rope(g_qip.qkv, g_qip.cs, g_qip.qkv, &rq) && vkc_mla_rope(g_qip.qkv, g_qip.cs, g_qip.qkv, &rk) &&
+             vkc_copy(g_qic.pk[l], 0, g_qip.qkv, KO, Ld) && vkc_copy(g_qic.pv[l], 0, g_qip.qkv, VO, Ld);
+        if (ok && l + 1 < nl) {   /* the last block's output is never read: only its keys and values are */
+            ok = (ncausal == 0 || vkc_enc_attn(g_qip.qkv, NULL, NULL, g_qip.a, g_qip.rng, NULL, NULL, &at));
+            for (int i = 0; ok && i < nseg; i++) ok = qic_pattn(d, L, seg[i][0], seg[i][1], seg[i][2]);
+            ok = ok &&
+                 vkc_matmul(qic_tensor(&B->o), g_qip.a, 0, g_qip.h, 0, L) &&
+                 vkc_ew(g_qip.x, g_qip.x, g_qip.h, NULL, g_qic.mod, &g1) &&
+                 vkc_enc_norm(g_qip.x, NULL, g_qic.mod, g_qip.h, &n2) &&
+                 vkc_matmul(qic_tensor(&B->gate), g_qip.h, 0, g_qip.g, 0, L) &&
+                 vkc_matmul(qic_tensor(&B->proj), g_qip.h, 0, g_qip.u, 0, L) &&
+                 vkc_ew(g_qip.g, g_qip.g, g_qip.u, NULL, NULL, &sw) &&
+                 vkc_matmul(qic_tensor(&B->out), g_qip.g, 0, g_qip.h, 0, L) &&
+                 vkc_ew(g_qip.x, g_qip.x, g_qip.h, NULL, g_qic.mod, &g2);
+        }
+        ok = ok && vkc_submit(l + 1 == nl);   /* a submission a block: no single one runs for seconds */
+        ok = ok && (l + 1 == nl || vkc_begin());
+    }
+    free(lim); free(seg);
+    if (!ok) {
+        if (!vkc_lost()) { vkc_finish(); coli_vk_mark_lost_dev(0); }
+        qic_pfx_free();
+        qic_off("a frame of the prompt's prefix failed (the device was lost); the prefix runs again on the CPU");
+        return 0;
+    }
+    /* the keys and values back for the host (the CPU step and the oracle read them): the keys in the CPU's rotary order */
+    float *tmp = malloc(Ld * sizeof(float));
+    for (int l = 0; ok && tmp && l < nl; l++) {
+        p->K[l] = fmalloc(Ld); p->V[l] = fmalloc(Ld);
+        ok = vkc_read(g_qic.pk[l], 0, tmp, Ld * 4) && vkc_read(g_qic.pv[l], 0, p->V[l], Ld * 4);
+        if (!ok) break;
+        #pragma omp parallel for schedule(static)
+        for (int r = 0; r < L; r++)
+            for (int h = 0; h < H; h++) {
+                const float *src = tmp + (size_t)r * D + (size_t)h * hd;
+                float *dst = p->K[l] + (size_t)r * D + (size_t)h * hd;
+                for (int j = 0; j < half; j++) { dst[2 * j] = src[j]; dst[2 * j + 1] = src[j + half]; }
+            }
+    }
+    free(tmp);
+    qic_pfx_free();
+    if (!ok || !tmp) {
+        for (int l = 0; l < nl; l++) { free(p->K[l]); free(p->V[l]); p->K[l] = p->V[l] = NULL; }
+        qic_off("the device failed reading the prompt's keys and values back");
+        return 0;
+    }
+    g_qic.prefix_gen = p->gen;
     return 1;
 }
 

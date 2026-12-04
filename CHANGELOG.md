@@ -5,6 +5,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Qwen-Image edits: the prompt's prefix on the card
+
+An edit's reference prefix (the pictures' and the instruction's keys and values through the 32 blocks), which ran on the CPU, runs on the Vulkan chain: 8.5 to 10.9 s became 1.1 s on an RTX 5090, a warm 768x768
+edit 25.7 s to 18.1 s run directly, the picture within 1 of 255 of the CPU prefix's. The engine also prints the stages of an edit's encode on stderr. `COLI_VK_QI_PREFIX=cpu` keeps the prefix on the CPU.
+[docs/qwen-image.md](docs/qwen-image.md), [docs/fork-changes.md](docs/fork-changes.md) 2.52
+
 ### Z-Image's noise refiner on the card
 
 The two noise-refiner blocks, which ran on the CPU every step, run first on the device chain: a 1024x1024 step went from 2.03 s to 0.89 s on an RTX 5090 and the 8 denoising steps from 18.1 s to 8.0 s.

@@ -847,6 +847,9 @@ static void dit_rope_apply(float *x, int T, int heads, int hd, const float *cs, 
  * h x w tokens advances pos by max(h, w), not by h * w (dit_prefix_edit). */
 typedef struct { int L, pos; float **K, **V; unsigned gen; } Prefix;
 static unsigned g_qi_gen;   /* every prefix and step layout a number of its own (the device chain's uploads) */
+#ifdef COLI_VULKAN
+static int qic_prefix_run(Dit *d, const float *x, int L, const int *qlim, const float *cs, const float *sn, Prefix *p);   /* qwenimage_chain.h */
+#endif
 
 static void prefix_free(Prefix *p, int layers){
     if (p->K) for (int l = 0; l < layers; l++) { free(p->K[l]); free(p->V[l]); }
@@ -923,6 +926,10 @@ static void dit_prefix_run(Dit *d, float *x, int L, const int *pos3, const int *
     if (sn_out) memcpy(sn_out, sn, (size_t)L * d->hd / 2 * 4);
     p->L = L; p->pos = pos_after; p->gen = ++g_qi_gen;
     p->K = calloc(d->layers, sizeof(float *)); p->V = calloc(d->layers, sizeof(float *));
+#ifdef COLI_VULKAN
+    /* the blocks on the device when the chain takes them (qwenimage_chain.h): the same keys and values, to rounding */
+    if (qic_prefix_run(d, x, L, qlim, cs, sn, p)) { free(x); free(mod); free(outs); free(cs); free(sn); return; }
+#endif
     DitScratch w; scratch_alloc(&w, d, L);
     for (int l = 0; l < d->layers; l++) {
         p->K[l] = fmalloc((size_t)L * D); p->V[l] = fmalloc((size_t)L * D);

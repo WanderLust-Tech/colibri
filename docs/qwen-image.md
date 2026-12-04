@@ -402,6 +402,17 @@ denoising steps from 6.8 s to 3.9 s) and the picture is 66 dB from the f32 one (
 no longer cut into 64-row slices on a discrete GPU (`vkc_attn_full_slice`); a build between 2026-11-27 and this
 change, with the Windows slice default of 2^30, took 4.8 s a step.
 
+The prompt's prefix (the keys and values of the text rows, and of the reference pictures' rows in an edit, which a step's image rows
+attend to) runs on the chain too (`qic_prefix_run` in `qwenimage_chain.h`), when every block is on the device: the same block over the
+whole prefix at t = 0, its keys and values left in the device buffers the steps read (the first step uploads nothing) and read back to the
+host's copy (the CPU step and the oracle read that). The attention is masked: a row sees the keys up to its limit. The rows of one reference
+picture all see the same range, so each picture is one flash-attention call over its keys; the text rows are causal, and go through the
+per-row-range kernel (`chain_enc.comp`) in one call whose other rows have an empty range. `COLI_VK_QI_PREFIX=cpu` keeps the prefix on the
+CPU, `COLI_VK_QI_STEP=cpu` (a debug switch) the steps. A 768x768 edit's prefix (2336 rows through 32 blocks) was 8.5 to 10.9 s on the CPU
+and is 1.1 s on an RTX 5090 (3.0 s the first time, with the buffers and pipelines), a warm edit run directly 25.7 s to 18.1 s and its first
+step 0.87 to 1.36 s to 0.54 s; the picture is 68.8 dB from the CPU prefix's (at most 1 of 255). What is left of an edit's encode, from the
+`edit encode:` lines on stderr: the vision tower 3.4 s (576 tokens), the text encoder 6.4 s (608 tokens), the VAE encoder 1.8 to 2.2 s.
+
 Measured on a Radeon 780M (an integrated GPU sharing the RAM of the 8-core Zen 4
 above), 8 steps:
 
