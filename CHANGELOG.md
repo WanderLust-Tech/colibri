@@ -5,6 +5,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### JoyCaption's vision tower on the card
+
+The SigLIP tower and the projector run on the Vulkan card as one chain (the decision engines' encoder ops: layer norms, the matmuls, the attention of every
+row over every row), so a picture is read in 0.04 s instead of 1.1 s and agrees with the CPU's rows to 3e-6. [docs/joycaption.md](docs/joycaption.md)
+
 ### A caption mode picker in the dashboard (JoyCaption)
 
 Above the message box of a JoyCaption chat (or a preset of it) a row offers the modes the model was trained on, descriptive in a formal or casual tone, straightforward, a Stable Diffusion

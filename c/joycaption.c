@@ -532,6 +532,9 @@ static void model_load(Model *m, const char *snap, int ctx){
 /* pix: the picture as the processor leaves it before normalising, RGB bytes [vimg][vimg][3]. Returns the language model's
  * input rows [n_img][D] (malloc). If trace is not NULL, trace[0] = the embeddings, [1] = after layer 0, [2] = the chosen
  * hidden state, [3] = the projector's output (all [P][..] buffers owned by the caller). */
+#ifdef COLI_VULKAN
+static float *jct_encode(Model *m, const float *patches, float **trace);   /* joycaption_vis.h: the tower on the device */
+#endif
 static float *vision_encode(Model *m, const uint8_t *pix, float **trace){
     const Cfg *c = &m->c; const int P = c->vP, vD = c->vD, vI = c->vI, ps = c->vpatch, W = c->vimg, gw = W / ps, kp = 3 * ps * ps;
     float *patches = fmalloc((size_t)P * kp);
@@ -545,6 +548,12 @@ static float *vision_encode(Model *m, const uint8_t *pix, float **trace){
                     o[ch * ps * ps + ky * ps + kx] = (x - 0.5f) / 0.5f;
                 }
     }
+#ifdef COLI_VULKAN
+    {   /* the whole tower on the device when the chain is on; the rows are the CPU's to rounding */
+        float *dev = jct_encode(m, patches, trace);
+        if (dev) { free(patches); return dev; }
+    }
+#endif
     float *x = fmalloc((size_t)P * vD);
     linear(x, patches, P, &m->patch);
     free(patches);
@@ -598,6 +607,7 @@ typedef struct { int start, ntok; uint8_t *pix; float *feat; uint64_t key; } Img
 
 #ifdef COLI_VULKAN
 #include "joycaption_chain.h"   /* the layers on the device, a step at a time */
+#include "joycaption_vis.h"     /* the tower and the projector on the device, a picture at a time */
 #endif
 
 static const ImgSpan *span_at(const ImgSpan *sp, int nsp, int p){
@@ -1194,7 +1204,7 @@ static void vk_init(void){
 
 int main(int argc, char **argv){
     coli_omp_tune_threads("joycaption");
-    const char *snap = getenv("SNAP"), *ref = NULL, *pic = NULL, *prompt = NULL, *tokfile = NULL;
+    const char *snap = getenv("SNAP"), *ref = NULL, *pic = NULL, *prompt = NULL, *tokfile = NULL, *visdiff = NULL;
     int ntok = 128;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
@@ -1204,6 +1214,7 @@ int main(int argc, char **argv){
         else if (!strcmp(a, "--prompt") && v) { prompt = v; i++; }
         else if (!strcmp(a, "--n") && v) { ntok = atoi(v); i++; }
         else if (!strcmp(a, "--tokcheck") && v) { tokfile = v; i++; }
+        else if (!strcmp(a, "--visdiff") && v) { visdiff = v; i++; }
         else if (a[0] == '-') { fprintf(stderr, "usage: joycaption --model DIR --ref REFDIR | --prompt TEXT [--pic IMG.rgb] [--n 128]\n       (served by the gateway: SNAP=DIR SERVE=1 SERVE_BATCH=1)\n"); return 2; }
     }
     if (!snap) { coli_print_launcher_help("JoyCaption", "SNAP=<model directory> SERVE=1 ./joycaption"); return 1; }
@@ -1223,6 +1234,23 @@ int main(int argc, char **argv){
     vk_init();
     static Model m;
     model_load(&m, snap, ref ? 1024 : ctx);
+#ifdef COLI_VULKAN
+    if (visdiff) {      /* the tower on the device against the CPU's, on one picture (raw 384x384 RGB bytes) */
+        size_t want = (size_t)m.c.vimg * m.c.vimg * 3; uint8_t *pix = xmalloc(want);
+        FILE *f = fopen(visdiff, "rb"); if (!f || fread(pix, 1, want, f) != want) die("cannot read %zu bytes from %s", want, visdiff);
+        fclose(f);
+        double t0 = now_s(); float *dev = vision_encode(&m, pix, NULL); double td = now_s() - t0;
+        t0 = now_s(); dev = vision_encode(&m, pix, NULL); td = now_s() - t0;      /* the second: the weights are up */
+        if (g_jv.failed || !g_jv.pics) die("the device's tower did not run");
+        g_jv.failed = 1;
+        t0 = now_s(); float *cpu = vision_encode(&m, pix, NULL); double tc = now_s() - t0;
+        double e = 0, w2 = 0, mx = 0; size_t nn = (size_t)m.c.n_img * m.c.D;
+        for (size_t i = 0; i < nn; i++) { double d = (double)dev[i] - cpu[i]; e += d * d; w2 += (double)cpu[i] * cpu[i]; if (fabs(d) > mx) mx = fabs(d); }
+        fprintf(stderr, "[visdiff] device %.3f s, CPU %.3f s; %zu values, max|diff| %.3e, rel %.3e\n", td, tc, nn, mx, sqrt(e / w2));
+        return 0;
+    }
+#endif
+    (void)visdiff;
     if (ref) { int rc = run_oracle(&m, snap, ref);
 #ifdef COLI_VULKAN
         jcc_report();

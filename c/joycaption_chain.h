@@ -234,7 +234,9 @@ static int jcc_forward(Model *m, Seq *q, const float *xrows, int S, int pos0, fl
     return 1;
 }
 
+static void jct_report(void);
 static void jcc_report(void){
+    jct_report();
     if (!g_jc.ok || !g_jc.steps) return;
     VkcStats st; vkc_stats(&st);
     fprintf(stderr, "[VK] joycaption chain: %llu steps (%.2f s on the device), %llu mirror uploads, %llu declined, %llu frames, %.1f MiB on the device\n",

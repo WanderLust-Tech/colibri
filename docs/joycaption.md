@@ -14,7 +14,7 @@ can use it, and a caption can be sent on to Z-Image or Qwen-Image as a prompt.
 | licence | Llama 3.1 Community License (attribution and the acceptable-use policy apply); not gated on Hugging Face |
 | picture | any size, squashed to 384 x 384 (no crop, no padding); 27 x 27 = 729 tokens |
 | context | 131072 in the checkpoint; the engine's default is 8192 (`CTX`) |
-| speed (RTX 5090) | a picture and a 787-token prompt read in 2.4 s (the tower 1 s of it), then 79 tokens a second; 21 before the decode chain, 5.6 s for the prompt |
+| speed (RTX 5090) | a picture and a 787-token prompt read in 2.4 s from a cold start (the weights go up), the tower 0.04 s of it, then 79 tokens a second; 21 before the decode chain, 5.6 s for the prompt |
 | speed (CPU, 8 performance cores) | 15 s for the same prompt, 2.6 tokens a second |
 
 ## Using it
@@ -78,7 +78,10 @@ The checkpoint is read where it lies (sharded safetensors, no conversion step) a
 - **Vision tower**: the 14 x 14 patch convolution as a matrix over the patches (the picture's last 6 of 384 pixels are dropped:
   `384 = 27 x 14 + 6`, the convolution has no padding), learned positions, 26 of the 27 pre-norm layers (the model reads
   `hidden_states[-2]`, so the last layer, the final norm and the pooling head are never used) of full attention (16 heads of 72) and a
-  GELU(tanh) MLP, every linear biased. f32 weights on the CPU: 0.4 B parameters, and the picture's features want the precision.
+  GELU(tanh) MLP, every linear biased. f32 weights: 0.4 B parameters, and the picture's features want the precision. With `COLI_VULKAN=1` the whole
+  tower and the projector run on the card as one chain (`joycaption_vis.h`, the decision engines' encoder ops: LayerNorm with weight and bias, the matmuls
+  with `vkc_enc_bias` for the biases and the GELU, the attention of every row over every row with 72-wide heads, the residuals): 0.04 s a picture against
+  1.1 s on the CPU, the rows agreeing to 3e-6. Only the patches go up and the projected rows come down. `JC_VK_CHAIN=0` keeps it on the CPU.
 - **Projector**: Linear, exact GELU, Linear, to 4096.
 - **Language model**: Llama 3.1: 32 layers, 32 heads over 8 KV heads of 128, SwiGLU 14336, RMSNorm 1e-5, RoPE (rotate-half form) with the
   `llama3` frequency scaling (factor 8, low 1, high 4, original 8192, theta 500000), an untied head over 128256 tokens. Int8 rows with
@@ -124,7 +127,8 @@ disk. `joycaption --model DIR --ref DIR/ref` compares every stage:
 It is the CI job `joycaption-tiny-check`, with 8 serve tests (`tests/test_joycaption_engine_serve.py`: the handshake, a stable greedy
 reply, a picture that changes the reply and another that changes it again, KV reuse and what a different picture keeps, refusals that
 leave the engine ready, two conversations, a prompt that does not fit, EOF), the gateway tests (`tests/test_joycaption_gateway.py`)
-and 40 mutations of the engine, 15 more of the chain (a wrong rope position, keys not rotated, the attention's base, values cached at the wrong place or
+and 40 mutations of the engine, 13 of the tower on the card (two survive, both equivalent: a key's bias adds one constant to a query's scores and softmax
+does not see it, and the first-token drop is for a strategy the fixture does not use), 15 more of the chain (a wrong rope position, keys not rotated, the attention's base, values cached at the wrong place or
 layer, SwiGLU as an add, a norm weight, the final norm's row, a dropped residual, the host's rows, the scale, a mirror upload skipped, an owner change
 not noticed, a CPU step that does not lower the mirror) all caught, and the oracle and the serve tests also run on the card (`COLI_VULKAN=1`: the chain's
 logits agree with transformers to 6e-7, a conversation that outgrows the mirror says what the CPU says) (a wrong rope sign, adjacent pairs, theta, each branch of the frequency ramp, the scale, causality, the
@@ -146,7 +150,6 @@ tokens reused (`usage.prompt_tokens_details.cached_tokens`): the picture's rows 
 
 - The decode runs at 79 tokens a second, 12.6 ms a token: the weights are 8.5 GB and the card reads 1.8 TB a second, so about 5 ms is the
   floor; the gap is the step's many small submissions and the attention's per-head work (`COLI_VK_CHAIN_PROF=1` would say where).
-- The tower runs on the CPU (1 s a picture): it is the f32 part, and small next to the prompt.
 - No grammar (JSON mode), no tools, no logprobs, no batching of conversations in one decode step (several `KV_SLOTS` take turns).
 - One picture per conversation; the context window is f32 keys and values (2 GB at 8192 tokens).
 - No float32 reference of the 8.5B (it needs 34 GB of RAM): the real model is held to a bf16 `transformers` run and the tiny one to float32.

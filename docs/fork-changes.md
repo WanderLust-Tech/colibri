@@ -1011,7 +1011,9 @@ reading ran at 87 tok/s. The Qwen engine had put its experts into the same frame
   a picture and a 787-token prompt in 2.4 s (5.6 before) and 79 tokens a second (21 before); the caption is the same words. 2.6 tokens a second on the CPU.
 - **Caption modes in the dashboard** (`web/src/lib/caption.ts`, `components/CaptionModes.tsx`): a row above the message box for JoyCaption and its presets that writes the
   trained prompt for a mode and a length; 6 tests of the prompts, the whole web suite 422 passing, seen in both themes against the live router.
-- Open: the tower on the card, the chain's last factor of two (12.6 ms a token against a floor of 5), JSON mode
+- **The tower on the card** (`joycaption_vis.h`): the SigLIP tower and the projector as one chain from the decision engines' encoder ops; a picture 0.04 s against 1.1 s on
+  the CPU, rows agreeing to 3e-6 on the real model and to 5e-7 against transformers on the tiny one; 13 mutations (two equivalent survivors).
+- Open: the chain's last factor of two (12.6 ms a token against a floor of 5), JSON mode
   and tools, several pictures.
 
 ### 2.45 FLUX.2 klein (local main, 2026-12-03; not pushed, not deployed)

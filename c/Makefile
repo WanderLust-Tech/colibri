@@ -1738,7 +1738,7 @@ ifneq ($(EXE),)
 .PHONY: joycaption
 joycaption: joycaption$(EXE)
 endif
-joycaption$(EXE): joycaption.c joycaption_chain.h st.h json.h tok.h qi_gemm.h kv_prefix.h kv_image_key.h serve_codec.h serve_budget.h serve_poll.h compat.h omp_tune.h $(VK_OBJ) $(VK_SPV) .build-config
+joycaption$(EXE): joycaption.c joycaption_chain.h joycaption_vis.h st.h json.h tok.h qi_gemm.h kv_prefix.h kv_image_key.h serve_codec.h serve_budget.h serve_poll.h compat.h omp_tune.h $(VK_OBJ) $(VK_SPV) .build-config
 	$(CC) $(CFLAGS) joycaption.c $(VK_OBJ) -o joycaption$(EXE) $(LDFLAGS)
 
 # ACE-Step 1.5 text-to-music, built stage by stage (acestep.c says where it is). The engine is complete on its own
