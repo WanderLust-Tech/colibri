@@ -1724,7 +1724,7 @@ ifneq ($(EXE),)
 .PHONY: zimage
 zimage: zimage$(EXE)
 endif
-zimage$(EXE): zimage.c $(VK_OBJ) $(VK_SPV) .build-config
+zimage$(EXE): zimage.c zimage_chain.h zimage_vae_vk.h $(VK_OBJ) $(VK_SPV) .build-config
 	$(CC) $(CFLAGS) zimage.c $(VK_OBJ) -o zimage$(EXE) $(LDFLAGS)
 
 # FLUX.2 [klein] (docs/flux2.md): the same kernels and the same line protocol as zimage, a different network.

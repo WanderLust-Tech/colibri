@@ -50,7 +50,8 @@ the clone that serves port 8000):
 | `context_length` on the model card | `26af52c9` | yes | yes | yes (2026-11-10): `gemma4.exe` and `qwen36.exe` relinked, router restarted |
 | Z-Image-Turbo (text to picture) | `feat/zimage` | yes (`6a506de9`) | yes | yes (2026-11-18), 2.21 |
 | FLUX.2 klein 9B and 4B (text to picture and editing with reference pictures) | local main (2026-12-03) | yes (`0174bb79`) | yes | yes (2026-12-03: text to picture, then editing); both models uninstalled the same day (the user found the pictures mundane), the code stays, 2.45 |
-| Flash attention for Z-Image, Qwen-Image and FLUX.2 (`chain_attn_fa.comp`), and whole attention slices on a discrete GPU | local `main` (2026-12-03) | no | no | no, 2.48 |
+| Z-Image's VAE decoder on the device (`zimage_vae_vk.h`) | local `main` (2026-12-03) | no | no | no, 2.49 |
+| Flash attention for Z-Image, Qwen-Image and FLUX.2 (`chain_attn_fa.comp`), and whole attention slices on a discrete GPU | `main` (2026-12-03) | yes (`32003785`) | yes | yes (2026-12-03): `vk_chain.o`, `zimage.exe`, `qwenimage.exe`, `flux2.exe` rebuilt (backups `.prev-flash`), router restarted, 2.48 |
 | JoyCaption Beta One (a picture in, a caption out; `joycaption.c`, family `joycaption`), its decode chain, the tower on the card and the dashboard's caption modes | `main` (2026-12-04) | yes (`1f2555cd`) | yes | yes (2026-12-04, the faster decode 2026-12-03): `joycaption.exe` is the `VK=1` build (backups `.prev-chain`, `.prev-tower`, `.prev-attn`), `web/dist` rebuilt, router restarted; the model folder is in `colibri-models`, 2.46 (the second one: see 2.46 JoyCaption) |
 | Installing and removing models while it runs (`coli model install`, router API, dashboard) | `feat/model-installer` | yes (`6b0e6432`) | yes | yes (2026-11-19), 2.22 |
 | Embeddings, `/v1/embeddings` (Qwen3-Embedding) | `feat/embeddings` | yes (`a6a2407a`) | yes | yes (2026-11-20), 2.23 |
@@ -899,7 +900,17 @@ Responses API to chat completions, which is all Codex speaks; the fork's `coli l
   storage, `colibri.routerMcpServers`), **Colibri: Review MCP Servers from the Router**, the menu's approve and revoke. 24 new tests (8 in a real VS Code with a real
   MCP server), 25 of 25 mutants caught. Extension repo, not yet pushed.
 
-### 2.48 Flash attention for the diffusion engines (`main`, 2026-12-03; local, not pushed, not deployed)
+### 2.49 Z-Image's VAE on the device (`main`, 2026-12-03; local, not pushed, not deployed)
+
+- **`zimage_vae_vk.h`**: the decoder half of `flux2_vae_vk.h` for Z-Image's 16-channel Flux VAE (no post-quant convolution, no batch-norm latents), run when the transformer's chain
+  does; `ZIMAGE_VAE_CPU=1` and any failure keep the CPU decode. `zimage.c`'s convolution weights and taps now use FLUX.2's (kx, ky, channel) order (the device's GEMM reads the same
+  copy), which changes the CPU decoder's sums at rounding level only. 1024x1024: decode 10.9 s on the CPU, 2.4 s on the device (the mid attention stays on the CPU),
+  the picture 96 dB from the CPU decoder's; a 1024x1024 picture is now 17.7 s of denoising and 2.4 s of decode (zimage.md's table).
+- **Held**: the tiny oracle's VAE stage on the card agrees with diffusers to 7e-7 (the CPU: 8e-7), the 12 serve tests pass with and without a card, 11 mutations of the device
+  decoder caught (the shift, a mid resnet, the mid attention, a shortcut, the SiLU of the last norm, a bias, an up block's resnets, the upsample, the groups, the shortcut's bias,
+  the channel order).
+
+### 2.48 Flash attention for the diffusion engines (`main`, 2026-12-03; pushed (`32003785`) and live)
 
 - **The kernel** (`shaders/chain_attn_fa.comp`, `chain_attn_cvt.comp`, `vkc_attn_full_flash`): a diffusion step's attention, every row over every row, as one-pass flash
   attention on KHR cooperative matrices; a subgroup owns 16 query rows for the whole walk (Q in registers, the output in accumulators), a workgroup stages 64 keys of K and

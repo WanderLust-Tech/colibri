@@ -70,9 +70,10 @@ loading the weights the first time (the text encoder 5 s, the transformer 14 s);
 | 768x768, **device chain** (`VK=1`, `COLI_VULKAN=1`) | **1.4 s** | **13 s** | 6.0 s |
 | 1024x1024, CPU | 41 s | 328 s | 11.1 s |
 | 1024x1024, **device chain** | **3.2 s** | **27 s** | 11.1 s |
+| 1024x1024, device chain, flash attention and the VAE on the device (later; the same card, 8 steps, seed 7) | **2.0 s** | **17.7 s** | **2.4 s** |
 
 Qwen-Image-2.1 on the same machine, 768x768: CPU 18.3 s a step, device chain 1.04 s a step, VAE 1.8 s (its VAE runs
-on the device; Z-Image's does not yet). On the CPU the two are within a fifth of each other; Z-Image's advantage is
+on the device; Z-Image's runs there too since the last row of the table above). On the CPU the two are within a fifth of each other; Z-Image's advantage is
 the memory it holds, and its licence.
 
 The CPU profile of a 768x768 step: 74% in the matrix products (about 1.6 TFLOPS of int8), 23% in the attention (f32,
@@ -84,6 +85,12 @@ chain (`zimage_chain.h`): the sequence goes up once, every block (norms, project
 residuals) runs on the device, and the image rows come back. The two refiner blocks on each side and the final layer
 stay on the CPU. `COLI_VK_CHAIN=0` keeps the blocks off the chain; a device that is lost mid-run hands the step back
 to the CPU.
+
+The VAE decoder runs on the device too when the chain does (`zimage_vae_vk.h`: FLUX.2's device decoder, `flux2_vae_vk.h`, for this
+16-channel Flux VAE: each 3x3 convolution is `chain_vae.comp`'s taps of a band of rows (the nearest 2x upsample folded into the read) and
+one GEMM, GroupNorm with SiLU is `chain_gn.comp`, a residual an add; the weights are the f32 ones, taps ordered (kx, ky, channel) as the
+CPU decoder's now are, so both read the same copy). 1024x1024: 10.9 s on the CPU, 2.4 s on the device, the picture 96 dB from the CPU
+decoder's (at most 1 of 255); `ZIMAGE_VAE_CPU=1` keeps it on the CPU, and a decode the device cannot do (its memory) is done on the CPU.
 
 The attention is flash attention on the matrix units where the device has them (`chain_attn_fa.comp`, f16 operands; a discrete GPU
 only: an integrated one keeps the f32 kernel unless `COLI_VK_ATTN_FA=1`); `COLI_VK_ZI_ATTN=f32` keeps the f32 kernel. On an RTX 5090 at
@@ -123,8 +130,10 @@ seconds, for CI (`zimage-tiny-check`): padded caption and image rows, a timestep
 - **The base Z-Image** (`Tongyi-MAI/Z-Image`, 20.5 GB, bf16): the same network, but made for about 50 steps with
   classifier-free guidance (a second pass with a negative prompt each step). The engine loads it but runs it
   without guidance, which is not how it is meant to run (not tried); guidance is not implemented.
-- **The VAE on the device.** The decode is 6 s at 768x768 and 11 s at 1024x1024 on the CPU, now the biggest piece of a
-  picture on a card; Qwen-Image's decoder runs on the device and takes 1.8 s.
+- **The mid attention of the VAE on the device.** The decoder runs on the device (`zimage_vae_vk.h`, below) except the one
+  single-head attention over every pixel in the middle block (512 channels a head: past the chain's attention kernels), which
+  runs on the CPU between the two mid resnets, the map going down and back up (33 MB at 1024x1024); with it the decode is
+  2.4 s at 1024x1024 where the rest of the device's part is about one.
 - **Streaming blocks for a small card.** The chain runs only when the device holds all 30 blocks (about 7 GB with a
   1024x1024 step's buffers); on a card that cannot, the matrices still go to the device one by one.
 - **Previews** (`"preview": true` in a request) are not sent.

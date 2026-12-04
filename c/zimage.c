@@ -879,8 +879,8 @@ static void sched_sigmas(const Sched *s, int steps, float *sig, float *ts){
 /* Everything is NHWC f32: a pixel's channels are contiguous, so a 3x3 convolution is one matrix product over
  * im2col rows (taps in (ky, kx, channel) order) and its output rows are already NHWC. Convolutions run in bands of
  * rows so that the im2col matrix stays a few hundred MB at any size. */
-typedef struct { int cin, cout, k; float *w, *b; } Conv;
-typedef struct { float *g, *b; } GNorm;
+typedef struct { int cin, cout, k; float *w, *b; void *vk; int bo; } Conv;   /* vk, bo: the device's copy and its bias (zimage_vae_vk.h) */
+typedef struct { float *g, *b; int wo; } GNorm;
 typedef struct { GNorm n1, n2; Conv c1, c2, sc; int has_sc, cin, cout; } VRes;
 typedef struct { GNorm gn; Lin q, k, v, o; } VAttn;
 typedef struct {
@@ -905,7 +905,7 @@ static void conv_load(shards *S, const char *name, int cin, int cout, int k, Con
         for (int ci = 0; ci < cin; ci++)
             for (int ky = 0; ky < k; ky++)
                 for (int kx = 0; kx < k; kx++)
-                    c->w[(int64_t)co * k * k * cin + (ky * k + kx) * cin + ci] = raw[(((int64_t)co * cin + ci) * k + ky) * k + kx];
+                    c->w[(int64_t)co * k * k * cin + (kx * k + ky) * cin + ci] = raw[(((int64_t)co * cin + ci) * k + ky) * k + kx];
     free(raw);
     c->b = vec_load(S, bn, cout);
 }
@@ -1002,7 +1002,7 @@ static void vae_free(Vae *v){
     memset(v, 0, sizeof *v);
 }
 
-/* y[H][W][cout] = conv(x[H][W][cin]), zero padding, k = 3 or 1 */
+/* y[H][W][cout] = conv(x[H][W][cin]), zero padding, k = 3 or 1; the taps in (kx, ky, channel) order, the weights' order */
 static void conv_fwd(const Conv *c, const float *x, int H, int W, float *y){
     int K = c->k * c->k * c->cin;
     QiMat m = { QI_F32, c->cout, K, c->w, NULL, 0 };
@@ -1017,8 +1017,8 @@ static void conv_fwd(const Conv *c, const float *x, int H, int W, float *y){
         for (int p = 0; p < rows * W; p++) {
             int yy = y0 + p / W, xx = p % W;
             float *o = col + (size_t)p * K;
-            for (int ky = 0; ky < 3; ky++)
-                for (int kx = 0; kx < 3; kx++) {
+            for (int kx = 0; kx < 3; kx++)
+                for (int ky = 0; ky < 3; ky++) {
                     int sy = yy + ky - 1, sx = xx + kx - 1;
                     if (sy < 0 || sy >= H || sx < 0 || sx >= W) memset(o, 0, (size_t)c->cin * 4);
                     else memcpy(o, x + ((size_t)sy * W + sx) * c->cin, (size_t)c->cin * 4);
@@ -1082,9 +1082,18 @@ static void vattn_fwd(const Vae *v, const VAttn *a, float *x, int H, int W, floa
     for (int64_t i = 0; i < (int64_t)HW * C; i++) x[i] += t2[i];
 }
 
+#ifdef COLI_VULKAN
+#include "zimage_vae_vk.h"   /* the same decode on the device */
+#endif
+
 /* z[latent_ch][gh][gw] (the sampler's latent, NCHW) -> image. rgb_f, when not NULL, receives the pixels as [3][H][W] in
  * [-1, 1] before clamping (the reference's `decoded`); rgba, when not NULL, the bytes. H = 8 gh, W = 8 gw. */
 static int vae_decode(const Vae *v, const float *z, int gh, int gw, uint8_t *rgba, float *rgb_f){
+#ifdef COLI_VULKAN
+    /* on the device when the transformer's chain runs (COLI_VK_CHAIN decides); ZIMAGE_VAE_CPU=1 keeps it on the CPU */
+    if (g_vk_ready && g_zic.planned && g_zic_on > 0 && getenv("ZIMAGE_VAE_CPU") == NULL &&
+        zvv_decode((Vae *)v, z, gh, gw, rgba, rgb_f) == 0) return 0;
+#endif
     int H = gh, W = gw;
     size_t big = 0;
     { int h = gh, w = gw; for (int b = 0; b < 4; b++) {
@@ -1682,6 +1691,7 @@ static void zi_vk_report(void){
 #ifdef COLI_VULKAN
     if (g_vk_ready) fprintf(stderr, "[VK] zimage: %llu matmuls on the GPU\n", coli_vk_matmul_calls());
     zic_report();
+    if (g_zvv.decodes) fprintf(stderr, "[VK] zimage vae: %llu decodes on the device\n", g_zvv.decodes);
 #endif
 }
 

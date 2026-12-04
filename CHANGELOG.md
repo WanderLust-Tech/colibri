@@ -5,6 +5,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Z-Image's VAE on the card
+
+The VAE decoder runs on the Vulkan device (FLUX.2's device decoder, for Z-Image's 16-channel VAE): a 1024x1024 picture's decode went from 10.9 s on the CPU to 2.4 s, the picture 96 dB from the CPU decoder's.
+`ZIMAGE_VAE_CPU=1` keeps the CPU decode. [docs/zimage.md](docs/zimage.md), [docs/fork-changes.md](docs/fork-changes.md) 2.49
+
 ### Flash attention for Z-Image, Qwen-Image and FLUX.2
 
 A diffusion step's attention runs as one-pass flash attention on the card's matrix units (`chain_attn_fa.comp`): 2.1 ms against 16.4 for the f32 kernel at 4608 tokens. On an RTX 5090 at
