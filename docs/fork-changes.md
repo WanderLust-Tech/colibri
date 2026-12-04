@@ -50,7 +50,7 @@ the clone that serves port 8000):
 | `context_length` on the model card | `26af52c9` | yes | yes | yes (2026-11-10): `gemma4.exe` and `qwen36.exe` relinked, router restarted |
 | Z-Image-Turbo (text to picture) | `feat/zimage` | yes (`6a506de9`) | yes | yes (2026-11-18), 2.21 |
 | FLUX.2 klein 9B and 4B (text to picture and editing with reference pictures) | local main (2026-12-03) | yes (`0174bb79`) | yes | yes (2026-12-03: text to picture, then editing); both models uninstalled the same day (the user found the pictures mundane), the code stays, 2.45 |
-| JoyCaption Beta One (a picture in, a caption out; `joycaption.c`, family `joycaption`) | local main (2026-12-04) | yes (`3b28fcdd`); the decode chain no | yes | yes (2026-12-04, per-matrix path); the decode chain no, 2.46 |
+| JoyCaption Beta One (a picture in, a caption out; `joycaption.c`, family `joycaption`), its decode chain, the tower on the card and the dashboard's caption modes | `main` (2026-12-04) | yes (`4ee48097`) | yes | yes (2026-12-04): `joycaption.exe` is the `VK=1` build (backups `.prev-chain`, `.prev-tower`), `web/dist` rebuilt, router restarted; the model folder is in `colibri-models`, 2.46 (the second one: see 2.46 JoyCaption) |
 | Installing and removing models while it runs (`coli model install`, router API, dashboard) | `feat/model-installer` | yes (`6b0e6432`) | yes | yes (2026-11-19), 2.22 |
 | Embeddings, `/v1/embeddings` (Qwen3-Embedding) | `feat/embeddings` | yes (`a6a2407a`) | yes | yes (2026-11-20), 2.23 |
 | Reranking, `/v1/rerank` (Qwen3-Reranker); shared start; `coli embed` and `coli rerank` | `feat/reranker`, `feat/rerank-prefix` | yes (`ea3f4bda`, `f29d170c`) | yes | yes (2026-11-20), 2.24, 2.25 |
@@ -991,7 +991,7 @@ reading ran at 87 tok/s. The Qwen engine had put its experts into the same frame
   so a prompt chunk goes through the per-matrix path (idea I1; done in 2.46); and the remaining gap between the device's own time and the step's wall time is the dispatches' gaps
   (about 670 small ones a token).
 
-### 2.46 JoyCaption Beta One (local main, 2026-12-04; not pushed, not deployed)
+### 2.46 JoyCaption Beta One (`main`, 2026-12-04; pushed (`4ee48097`) and live, the dashboard picker at `9011f796`)
 
 - **A captioning model**, `c/joycaption.c` ([joycaption.md](joycaption.md)): fancyfeast's LLaVA (a SigLIP2 so400m tower, a GELU projector, Llama 3.1 8B),
   read from the Hugging Face checkpoint as it is. The first chat engine in the fork for a dense Llama: the vision tower (27 layers read at
