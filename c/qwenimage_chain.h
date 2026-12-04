@@ -646,6 +646,146 @@ static float *qte_run(Te *te, const float *xh, int T, const int *pos3, const uin
     return out;
 }
 
+/* ---- the vision tower on the device ------------------------------------------------------------------------ */
+
+/* Qwen3-VL's vision tower (qivt_forward_cpu) as one chain over a picture's patches, the way joycaption_vis.h runs SigLIP's (the same 1152-wide,
+ * 16-head, 72-wide-head shapes): the patches go up as the rows of the patch convolution's matrix, the position embedding (bilinear over the
+ * learned grid, on the host) is added, then per block a LayerNorm with weight and bias (vkc_enc_norm), the fused q/k/v matmul with its bias
+ * (one [n][3 hidden] row a token, q | k | v), the 2-D rotary on q and k (vkc_rope, the host's cos/sin table), the full attention of every row
+ * over every row (vkc_enc_attn with the range [0, n-1]), the output projection and the residual, a LayerNorm, the MLP (fc1 with the tanh GELU,
+ * fc2) and the residual. The blocks the deepstack reads, and the last, come down as they are and the mergers (a LayerNorm over groups of four
+ * tokens, 4608 wide, past the device norm's 4096, and two matrices) run on the CPU. The weights stay bf16 as on the CPU (1.1 GB, up once).
+ * COLI_VK_QI_VIT=cpu keeps the tower on the CPU; COLI_VK_QI_VIT_CHECK=1 runs both and prints how far apart they are. Declines (-1: the CPU runs
+ * it): the chain off, streamed DiT blocks, a matrix the device refuses, no room for a buffer, any failure (and it is not tried again). */
+typedef struct {
+    int decided, on, gave_up, uploaded;
+    VkcBuf *prm, *xu, *posu, *csu, *rg, *x, *h, *qkv, *ctx, *f, *cs, *td;
+    size_t per, g0;
+    unsigned long long pics;
+    double ms;
+} QiVt;
+static QiVt g_qvt;
+
+static void qvt_give_up(const QiVit *v, const char *why) {
+    if (!g_qvt.gave_up) fprintf(stderr, "[VK] qwenimage vision tower: %s; it runs on the CPU\n", why);
+    g_qvt.gave_up = 1;
+    VkcBuf **b[12] = {&g_qvt.prm, &g_qvt.xu, &g_qvt.posu, &g_qvt.csu, &g_qvt.rg, &g_qvt.x, &g_qvt.h, &g_qvt.qkv, &g_qvt.ctx, &g_qvt.f, &g_qvt.cs, &g_qvt.td};
+    for (int i = 0; i < 12; i++) if (*b[i]) { vkc_free(*b[i]); *b[i] = NULL; }
+    (void)v;
+}
+
+static int qvt_run(const QiVit *v, const float *patches, int gh, int gw, float *out, float *ds) {
+    const char *pe = getenv("COLI_VK_QI_VIT");
+    if ((pe && !strcmp(pe, "cpu")) || g_qvt.gave_up || !g_vk_ready) return -1;
+    if (!g_qvt.decided) {
+        g_qvt.decided = 1;
+        g_qvt.on = vkc_init() && coli_vk_chain_decide("qwenimage", -1, COLI_VK_CHAIN_ON) == COLI_VK_CHAIN_ON;
+    }
+    if (!g_qvt.on || g_qic.streamed || vkc_lost()) return -1;
+    const int m = v->merge, H = v->hidden, hd = v->hd, half = hd / 2, q4 = hd / 4, nh = v->heads, I = v->inter, nl = v->depth, u = m * m;
+    if (gh <= 0 || gw <= 0 || gh % m || gw % m || (int64_t)gh * gw > (1 << 20) || hd > 128 || hd % 4 || H > 4096 || v->nds > QIVT_MAX_DS || !v->loaded) return -1;
+    const int n = gh * gw, K = v->in_ch * v->patch * v->patch;
+    const size_t nH = (size_t)n * H, per = (size_t)9 * H + I;
+    const double t0 = now_s();
+    if (!g_qvt.uploaded) {
+        if (!qic_tensor((Lin *)&v->pe)) { qvt_give_up(v, "the device refused the patch matrix"); return -1; }
+        for (int l = 0; l < nl; l++) {
+            const QivtBlock *B = &v->B[l];
+            Lin *mats[4] = {(Lin *)&B->qkv, (Lin *)&B->proj, (Lin *)&B->fc1, (Lin *)&B->fc2};
+            for (int k = 0; k < 4; k++) if (!qic_tensor(mats[k])) { qvt_give_up(v, "the device refused a matrix"); return -1; }
+        }
+        g_qvt.per = per; g_qvt.g0 = (size_t)nl * per;
+        size_t total = g_qvt.g0 + H;
+        float *arena = calloc(total, sizeof(float));
+        if (!arena) return -1;
+        for (int l = 0; l < nl; l++) {
+            const QivtBlock *B = &v->B[l]; float *a = arena + (size_t)l * per;
+            memcpy(a, B->n1w, (size_t)H * 4); memcpy(a + H, B->n1b, (size_t)H * 4);
+            memcpy(a + 2 * (size_t)H, B->n2w, (size_t)H * 4); memcpy(a + 3 * (size_t)H, B->n2b, (size_t)H * 4);
+            memcpy(a + 4 * (size_t)H, B->qkv_b, (size_t)3 * H * 4); memcpy(a + 7 * (size_t)H, B->proj_b, (size_t)H * 4);
+            memcpy(a + 8 * (size_t)H, B->fc1_b, (size_t)I * 4); memcpy(a + 8 * (size_t)H + I, B->fc2_b, (size_t)H * 4);
+        }
+        memcpy(arena + g_qvt.g0, v->pe_b, (size_t)H * 4);
+        g_qvt.prm = vkc_buf(total * 4, VKC_DEV);
+        int ok = g_qvt.prm && vkc_enc_ready() && vkc_begin() && vkc_write(g_qvt.prm, 0, arena, total * 4) && vkc_submit(1);
+        free(arena);
+        if (!ok) { qvt_give_up(v, "the device refused the parameters' buffer"); return -1; }
+        g_qvt.uploaded = 1;
+        fprintf(stderr, "[VK] qwenimage vision tower: %d blocks on the device, %.1f s\n", nl, now_s() - t0);
+    }
+    int ok = vkc_reserve(&g_qvt.xu, (size_t)n * K * 4, VKC_UP) && vkc_reserve(&g_qvt.posu, nH * 4, VKC_UP) &&
+             vkc_reserve(&g_qvt.csu, (size_t)n * hd * 4, VKC_UP) && vkc_reserve(&g_qvt.rg, (size_t)n * 8, VKC_UP) &&
+             vkc_reserve(&g_qvt.x, nH * 4, VKC_DEV) && vkc_reserve(&g_qvt.h, nH * 4, VKC_DEV) && vkc_reserve(&g_qvt.qkv, 3 * nH * 4, VKC_DEV) &&
+             vkc_reserve(&g_qvt.ctx, nH * 4, VKC_DEV) && vkc_reserve(&g_qvt.f, (size_t)n * I * 4, VKC_DEV) && vkc_reserve(&g_qvt.cs, (size_t)n * hd * 4, VKC_DEV) &&
+             vkc_reserve(&g_qvt.td, (size_t)(v->nds + 1) * nH * 4, VKC_DOWN);
+    if (!ok) { qvt_give_up(v, "the device refused the activations' buffers"); return -1; }
+    memcpy(vkc_ptr(g_qvt.xu), patches, (size_t)n * K * 4);
+    {   /* the position embedding (bilinear over the learned grid, in merge-block order) and the rotary table: qivt_forward_cpu's arithmetic */
+        float *pos = vkc_ptr(g_qvt.posu), *cs = vkc_ptr(g_qvt.csu); int32_t *rg = vkc_ptr(g_qvt.rg);
+        #pragma omp parallel for schedule(static)
+        for (int i = 0; i < n; i++) {
+            int row, col, ht[2], wt[2]; float hw[2], ww[2];
+            qivt_rc(i, gw, m, &row, &col);
+            qivt_taps(row, gh, v->side, ht, hw); qivt_taps(col, gw, v->side, wt, ww);
+            float *dst = pos + (size_t)i * H;
+            for (int c = 0; c < H; c++) dst[c] = 0.f;
+            for (int a = 0; a < 2; a++)
+                for (int b = 0; b < 2; b++) {
+                    float w = hw[a] * ww[b];
+                    if (w == 0.f) continue;
+                    const float *src = v->pos + (int64_t)(ht[a] * v->side + wt[b]) * H;
+                    for (int c = 0; c < H; c++) dst[c] += w * src[c];
+                }
+            for (int f = 0; f < half; f++) {
+                float inv = 1.f / powf(v->theta, (float)(2 * (f % q4)) / (float)(hd / 2));
+                float ang = (float)(f < q4 ? row : col) * inv;
+                cs[(size_t)i * hd + 2 * f] = cosf(ang); cs[(size_t)i * hd + 2 * f + 1] = sinf(ang);
+            }
+            rg[2 * i] = 0; rg[2 * i + 1] = n - 1;
+        }
+    }
+    const float scale = 1.f / sqrtf((float)hd);
+    VkcEw add = {VKC_EW_ADD, n * H, 1, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
+    VkcRope rq = {n * nh, nh, 0, 3 * H, hd, half, 0, hd}, rk = rq;
+    rk.x_off = H;
+    ok = vkc_begin() && vkc_copy(g_qvt.cs, 0, g_qvt.csu, 0, (size_t)n * hd) && vkc_matmul(qic_tensor((Lin *)&v->pe), g_qvt.xu, 0, g_qvt.x, 0, n);
+    {   VkcEncBias b = {1, n * H, H, 0, H, (int)g_qvt.g0, 0};
+        ok = ok && vkc_enc_bias(g_qvt.x, g_qvt.prm, &b) && vkc_ew(g_qvt.x, g_qvt.x, g_qvt.posu, NULL, NULL, &add); }
+    for (int l = 0; ok && l < nl; l++) {
+        const QivtBlock *B = &v->B[l];
+        const int wb = (int)(l * per);
+        VkcEncNorm n1 = {0, n, H, 0, H, 0, 0, 0, H, wb, wb + H, 0, v->eps}, n2 = n1;
+        n2.w_off = wb + 2 * H; n2.bias_off = wb + 3 * H;
+        VkcEncBias bq = {1, n * 3 * H, 3 * H, 0, 3 * H, wb + 4 * H, 0}, bo = {1, n * H, H, 0, H, wb + 7 * H, 0}, f2 = bo;
+        VkcEncBias f1 = {1, n * I, I, 0, I, wb + 8 * H, VKC_ENC_ACT_GELU_TANH};
+        f2.b_off = wb + 8 * H + I;
+        VkcEncAttn at = {5, n, nh, hd, 0, H, 2 * H, 3 * H, 0, H, 0, 0, 0, 0, 0, scale, 0};
+        ok = vkc_enc_norm(g_qvt.x, NULL, g_qvt.prm, g_qvt.h, &n1) &&
+             vkc_matmul(qic_tensor((Lin *)&B->qkv), g_qvt.h, 0, g_qvt.qkv, 0, n) && vkc_enc_bias(g_qvt.qkv, g_qvt.prm, &bq) &&
+             vkc_rope(g_qvt.qkv, g_qvt.cs, &rq) && vkc_rope(g_qvt.qkv, g_qvt.cs, &rk) &&
+             vkc_enc_attn(g_qvt.qkv, NULL, NULL, g_qvt.ctx, g_qvt.rg, NULL, NULL, &at) &&
+             vkc_matmul(qic_tensor((Lin *)&B->proj), g_qvt.ctx, 0, g_qvt.h, 0, n) && vkc_enc_bias(g_qvt.h, g_qvt.prm, &bo) && vkc_ew(g_qvt.x, g_qvt.x, g_qvt.h, NULL, NULL, &add) &&
+             vkc_enc_norm(g_qvt.x, NULL, g_qvt.prm, g_qvt.h, &n2) &&
+             vkc_matmul(qic_tensor((Lin *)&B->fc1), g_qvt.h, 0, g_qvt.f, 0, n) && vkc_enc_bias(g_qvt.f, g_qvt.prm, &f1) &&
+             vkc_matmul(qic_tensor((Lin *)&B->fc2), g_qvt.f, 0, g_qvt.h, 0, n) && vkc_enc_bias(g_qvt.h, g_qvt.prm, &f2) && vkc_ew(g_qvt.x, g_qvt.x, g_qvt.h, NULL, NULL, &add);
+        for (int j = 0; ok && ds && j < v->nds; j++)
+            if (v->ds_idx[j] == l) ok = vkc_copy(g_qvt.td, (size_t)j * nH, g_qvt.x, 0, nH);   /* a deepstack tap comes down as it is */
+        ok = ok && vkc_submit(0) && vkc_begin();
+    }
+    ok = ok && vkc_copy(g_qvt.td, (size_t)v->nds * nH, g_qvt.x, 0, nH) && vkc_submit(1);
+    if (!ok) {
+        if (!vkc_lost()) { vkc_finish(); coli_vk_mark_lost_dev(0); }
+        qvt_give_up(v, "a frame failed (the device was lost, or a shape its ops do not take)");
+        return -1;
+    }
+    const float *td = vkc_ptr(g_qvt.td);
+    for (int j = 0; ds && j < v->nds; j++) qivt_merge(v, &v->dsm[j], 1, td + (size_t)j * nH, n, ds + (size_t)j * (n / u) * v->out_hidden);
+    qivt_merge(v, &v->merger, 0, td + (size_t)v->nds * nH, n, out);
+    g_qvt.pics++;
+    g_qvt.ms += (now_s() - t0) * 1e3;
+    return n / u;
+}
+
 static void qic_report(void) {
     if (!g_qic.ok || !g_qic.steps) return;
     VkcStats st; vkc_stats(&st);

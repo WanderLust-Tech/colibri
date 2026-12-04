@@ -253,7 +253,7 @@ static void qivt_taps(int i, int size, int side, int *tap, float *wt){
 
 /* patches[n][in_ch*patch*patch] (merge-block order, gh x gw patches) -> out[n/u][out_hidden], and, for each
  * deepstack tap, ds[j][n/u][out_hidden]. ds may be NULL when the caller wants only the final tokens. */
-static int qivt_forward(const QiVit *v, const float *patches, int gh, int gw, float *out, float *ds){
+static int qivt_forward_cpu(const QiVit *v, const float *patches, int gh, int gw, float *out, float *ds){
     int m = v->merge;
     if (gh <= 0 || gw <= 0 || gh % m || gw % m || (int64_t)gh * gw > (1 << 20)) return -1;
     int n = gh * gw, H = v->hidden, hd = v->hd, half = hd / 2, q4 = hd / 4, nh = v->heads, u = m * m;
@@ -313,6 +313,32 @@ static int qivt_forward(const QiVit *v, const float *patches, int gh, int gw, fl
     qivt_merge(v, &v->merger, 0, x, n, out);
     free(x); free(h); free(att); free(qkv); free(mlp); free(cs); free(sn);
     return n / u;
+}
+
+#ifdef COLI_VULKAN
+static int qvt_run(const QiVit *v, const float *patches, int gh, int gw, float *out, float *ds);   /* qwenimage_chain.h */
+#endif
+/* the tower on the device when the chain takes it (qwenimage_chain.h), else on the CPU; COLI_VK_QI_VIT_CHECK=1 runs both and prints their distance */
+static int qivt_forward(const QiVit *v, const float *patches, int gh, int gw, float *out, float *ds){
+#ifdef COLI_VULKAN
+    int r = qvt_run(v, patches, gh, gw, out, ds);
+    if (r >= 0) {
+        if (getenv("COLI_VK_QI_VIT_CHECK")) {
+            int n = gh * gw, u = v->merge * v->merge, no = n / u;
+            size_t nout = (size_t)no * v->out_hidden, nds = ds ? (size_t)v->nds * nout : 0;
+            float *o2 = fmalloc(nout), *d2 = nds ? fmalloc(nds) : NULL;
+            qivt_forward_cpu(v, patches, gh, gw, o2, d2);
+            double en = 0, wn = 0, mx = 0, ed = 0, wd = 0;
+            for (size_t i = 0; i < nout; i++) { double d = (double)out[i] - o2[i]; en += d * d; wn += (double)o2[i] * o2[i]; if (fabs(d) > mx) mx = fabs(d); }
+            for (size_t i = 0; i < nds; i++) { double d = (double)ds[i] - d2[i]; ed += d * d; wd += (double)d2[i] * d2[i]; }
+            fprintf(stderr, "[qwenimage] vision tower check: the device against the CPU, tokens rel %.3e (max|err| %.3e), deepstack rel %.3e, %d tokens\n",
+                    sqrt(en / (wn > 0 ? wn : 1)), mx, sqrt(ed / (wd > 0 ? wd : 1)), no);
+            free(o2); free(d2);
+        }
+        return r;
+    }
+#endif
+    return qivt_forward_cpu(v, patches, gh, gw, out, ds);
 }
 
 /* RGBA [h][w][4] -> patches[(h/P/m)*(w/P/m)*m*m][in_ch*P*P], in merge-block order. The alpha is composited over

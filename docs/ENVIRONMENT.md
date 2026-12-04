@@ -284,6 +284,10 @@ With `COLI_VULKAN=1` every MoE engine (qwen36, qwen38, inkling, olmoe, kimi_k3, 
 | `COLI_VK_ATTN_FA` | on | A diffusion step's attention (Z-Image, Qwen-Image with int8 weights, FLUX.2) as flash attention on the matrix units (`chain_attn_fa.comp`, f16 operands); `0` never. An integrated GPU keeps the f32 kernel unless this is `1`. |
 | `COLI_VK_ZI_ATTN`, `COLI_VK_QI_ATTN`, `FLUX2_ATTN` | unset | `f32` keeps the f32 attention kernel in that engine; `coop` the older two-pass matrix kernel (Qwen-Image, FLUX.2). |
 | `COLI_VK_ATTN_BLOCK` | `16` | Rows from which the chain's attention takes the blocked shader (`chain_attnb.comp`: K and V read once per block of rows); `0` never. Below it, and at decode, `chain_attn.comp` as before. |
+| `COLI_VK_QI_VIT` | unset | `cpu` keeps Qwen-Image's vision tower (an edit's pictures into tokens) on the CPU instead of the device chain. |
+| `COLI_VK_QI_VIT_CHECK` | unset | `1` also runs the vision tower on the CPU and prints the device's distance (tokens and deepstack), for a test. |
+| `COLI_VK_QI_VAEENC` | unset | `cpu` keeps Qwen-Image's VAE encoder (an edit's reference pictures into latents) on the CPU. |
+| `COLI_VK_QI_VAEENC_CHECK` | unset | `1` also runs the VAE encoder on the CPU and prints the device's distance, for a test. |
 | `COLI_VK_QI_TE` | unset | Qwen-Image's text encoder (Qwen3-VL's language model, 6.95 GB int8) on the device chain: `cpu` keeps it on the CPU; `keep` keeps its weights on the device after the first use; `free` gives them back after each encode (only inputs of 256 rows or more then use the device). Unset: kept while 6 GiB stay free after them. |
 | `COLI_VK_QI_TE_CHECK` | unset | `1` also runs the text encoder's layers on the CPU and prints the device's distance from them (relative and max abs), for a test. |
 | `COLI_VK_QI_PREFIX` | unset | `cpu` keeps Qwen-Image's prompt prefix (the text rows' and an edit's reference rows' keys and values) on the CPU instead of the device chain (an edit's, 8.5 to 10.9 s there, 1.1 s on the device on an RTX 5090). |

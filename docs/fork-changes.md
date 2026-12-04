@@ -50,6 +50,7 @@ the clone that serves port 8000):
 | `context_length` on the model card | `26af52c9` | yes | yes | yes (2026-11-10): `gemma4.exe` and `qwen36.exe` relinked, router restarted |
 | Z-Image-Turbo (text to picture) | `feat/zimage` | yes (`6a506de9`) | yes | yes (2026-11-18), 2.21 |
 | FLUX.2 klein 9B and 4B (text to picture and editing with reference pictures) | local main (2026-12-03) | yes (`0174bb79`) | yes | yes (2026-12-03: text to picture, then editing); both models uninstalled the same day (the user found the pictures mundane), the code stays, 2.45 |
+| Qwen-Image's vision tower and VAE encoder on the chain (`qvt_run`, `qve_encode`, `chain_vae.comp` mode 2; warm edit 14.9 s to 7.1 s) | local `main` (2026-12-04) | no | no | no, 2.54 |
 | Qwen-Image's text encoder on the chain (`qte_run`, 6.4 s to 0.23 s for an edit's prompt) | local `main` (2026-12-04) | no | no | no, 2.53 |
 | Qwen-Image's prompt prefix on the chain (`qic_prefix_run`, an edit's prefix 8.5-10.9 s to 1.1 s) | local `main` (2026-12-04) | no | no | no, 2.52 |
 | Z-Image's noise refiner on the chain (`zimage_chain.h`, steps 2.03 s to 0.89 s) | local `main` (2026-12-04) | no | no | no, 2.51 |
@@ -912,6 +913,19 @@ Responses API to chat completions, which is all Codex speaks; the fork's `coli l
 - **Held**: the tiny oracle's VAE stage on the card agrees with diffusers to 7e-7 (the CPU: 8e-7), the 12 serve tests pass with and without a card, 11 mutations of the device
   decoder caught (the shift, a mid resnet, the mid attention, a shortcut, the SiLU of the last norm, a bias, an up block's resnets, the upsample, the groups, the shortcut's bias,
   the channel order).
+
+### 2.54 Qwen-Image's vision tower and VAE encoder on the chain (`main`, 2026-12-04; local, not pushed, not deployed)
+
+- **`qvt_run`** (`qwenimage_chain.h`): the Qwen3-VL vision tower as a device chain modelled on `joycaption_vis.h`: patch matmul, host position embedding and 2-D rotary table, per block `vkc_enc_norm`, the fused qkv matmul + bias
+  (`[n][3 hidden]` rows: rope on q at offset 0 and k at `hidden` with row stride `3 hidden`, `vkc_enc_attn` with `kv_row = 3 hidden`), proj, tanh-GELU MLP; tap and final maps come down and the mergers run on the CPU (the
+  deepstack norm is 4608 wide, the device norm takes 4096). `qivt_forward` is now `qvt_run` or `qivt_forward_cpu` (unchanged); the engine keeps the tower loaded between edits in serve mode (`engine_edit_prefix`).
+- **`qve_encode`** (`qwenimage_vae_vk.h`) and **`chain_vae.comp` mode 2**: the VAE encoder's convolutions and resnets on the decoder's helpers (their parameter buffer swapped to the encoder's for the call), FLUX.2's `vkc_vae_s2`
+  taps for the stride-2 convs, the AvgDown3D shortcut as a gather-sum shader mode (`factor_t` and the padded zero frame as in `qive_avgdown_add`); mid attention, quant_conv and the mean/std stay on the CPU.
+  `qive_encode` is now `qve_encode` or `qive_encode_cpu` (unchanged).
+- **Measured** (RTX 5090, run directly, warm 768x768 edit): vision tower 3.4-4.7 s to 0.55 s, VAE encoder 1.8 s to 0.19 s, the edit 25.7 s (start of the day) to 7.1 s; the all-device edit picture is 68.8 dB from the all-CPU one.
+  Held: the tiny whole-edit oracle with the self-checks (`COLI_VK_QI_VIT_CHECK`, `COLI_VK_QI_VAEENC_CHECK`) at 5e-7 and 2.7e-7, the t2i, edit and whole-edit oracles also with streamed blocks, with every device switch off and on the
+  CPU-only build, 14 serve tests with and without a card, 29 of 29 mutations (the tower's rotary axes, position embedding, biases, key rotation, attention range, GELU, deepstack slots and timing, norms, residual, scale,
+  mergers; the encoder's pooling, factor, stride, head gamma, attention, normalisation, pixel scaling, quant_conv, resnet gamma; the shader mode's zero frame, divisor, column tap and channel fold) caught.
 
 ### 2.53 Qwen-Image's text encoder on the chain (`main`, 2026-12-04; local, not pushed, not deployed)
 

@@ -19,7 +19,10 @@
  *   - z * std + mean and post_quant_conv (a 1x1 conv on the latent grid) run on the CPU
  *     before the upload, the clamp and the uint8 rounding (qiv_post) after the read-back.
  * The device sums in other orders than the CPU (the norms in float trees, the GEMMs by
- * tiles), so the pixels agree with the CPU's to rounding. */
+ * tiles), so the pixels agree with the CPU's to rounding.
+ *
+ * The encoder of an edit's reference pictures (qwenimage_vae_enc.h) runs here too, qve_encode below: the same helpers on its own
+ * parameters, FLUX.2's stride-2 taps (vkc_vae_s2) for the down convolutions, and chain_vae.comp's mode 2 for the AvgDown3D shortcut. */
 #include "vk_chain.h"
 
 #define QVV_TAPS ((size_t)64 << 20)   /* floats of a band's taps (256 MB) */
@@ -221,4 +224,171 @@ static int qvv_decode(QiVae *v, const float *z, int h, int w, uint8_t *rgba, flo
 #undef QVV_STAGE
     g_qvv.decodes++;
     return 0;
+}
+
+/* ---- the encoder (an edit's reference pictures) -------------------------------------------------------------------------------
+ * conv_in, five down blocks (two resnets, the stride-2 convolution on the map zero-padded by a column and a row at the right and bottom,
+ * the average-pooled input added), the mid block (resnet, the single-head attention on the CPU, resnet), RMS norm + SiLU, conv_out on
+ * the device; quant_conv, the mean's and std's normalisation on the CPU. COLI_VK_QI_VAEENC=cpu keeps it on the CPU. */
+static struct {
+    int ok, failed;
+    VkcBuf *prm;
+    unsigned long long encodes;
+} g_qve;
+
+static void qve_off(const char *why) {
+    if (!g_qve.failed) fprintf(stderr, "[VK] qwenimage vae encoder: %s; pictures are encoded on the CPU\n", why);
+    g_qve.failed = 1;
+}
+
+static int qve_convs(QiVaeEnc *e, QivConv **cv) {
+    int n = 0;
+    cv[n++] = &e->conv_in;
+    for (int i = 0; i < e->nblk; i++) {
+        QiveBlock *b = &e->blk[i];
+        for (int j = 0; j < b->nres; j++) {
+            cv[n++] = &b->res[j].c1; cv[n++] = &b->res[j].c2;
+            if (b->res[j].cin != b->res[j].cout) cv[n++] = &b->res[j].sc;
+        }
+        if (b->down) cv[n++] = &b->dsc;
+    }
+    for (int m = 0; m < 2; m++) { cv[n++] = &e->mid[m].c1; cv[n++] = &e->mid[m].c2; if (e->mid[m].cin != e->mid[m].cout) cv[n++] = &e->mid[m].sc; }
+    cv[n++] = &e->conv_out;
+    return n;
+}
+
+static int qve_setup(QiVaeEnc *e) {
+    QivConv *cv[1 + QIV_MAX_BLOCKS * (3 * QIV_MAX_RES + 1) + 6 + 1];
+    int nc = qve_convs(e, cv);
+    size_t n = 0;
+    for (int k = 0; k < nc; k++) { cv[k]->bo = (int)n; n += cv[k]->cout; }
+    for (int i = 0; i < e->nblk; i++)
+        for (int j = 0; j < e->blk[i].nres; j++) {
+            QivRes *r = &e->blk[i].res[j];
+            r->g1o = (int)n; n += r->cin; r->g2o = (int)n; n += r->cout;
+        }
+    for (int m = 0; m < 2; m++) { e->mid[m].g1o = (int)n; n += e->mid[m].cin; e->mid[m].g2o = (int)n; n += e->mid[m].cout; }
+    e->g_outo = (int)n; n += e->conv_out.cin;
+    float *a = malloc(n * sizeof(float));
+    if (!a) return 0;
+    for (int k = 0; k < nc; k++) memcpy(a + cv[k]->bo, cv[k]->b, (size_t)cv[k]->cout * sizeof(float));
+    for (int i = 0; i < e->nblk; i++)
+        for (int j = 0; j < e->blk[i].nres; j++) {
+            QivRes *r = &e->blk[i].res[j];
+            memcpy(a + r->g1o, r->g1, (size_t)r->cin * sizeof(float));
+            memcpy(a + r->g2o, r->g2, (size_t)r->cout * sizeof(float));
+        }
+    for (int m = 0; m < 2; m++) {
+        memcpy(a + e->mid[m].g1o, e->mid[m].g1, (size_t)e->mid[m].cin * sizeof(float));
+        memcpy(a + e->mid[m].g2o, e->mid[m].g2, (size_t)e->mid[m].cout * sizeof(float));
+    }
+    memcpy(a + e->g_outo, e->g_out, (size_t)e->conv_out.cin * sizeof(float));
+    g_qve.prm = vkc_buf(n * sizeof(float), VKC_DEV);
+    int ok = g_qve.prm && vkc_begin() && vkc_write(g_qve.prm, 0, a, n * sizeof(float)) && vkc_submit(1);
+    free(a);
+    for (int k = 0; ok && k < nc; k++)
+        ok = coli_vk_tensor_ensure((ColiVkTensor **)&cv[k]->vk, cv[k]->w, NULL, 10, cv[k]->cin * cv[k]->k * cv[k]->k, cv[k]->cout, 0);
+    if (!ok) { qve_off(vkc_lost() ? "the device was lost" : "the device refused its weights"); return 0; }
+    g_qve.ok = 1;
+    return 1;
+}
+
+/* y = conv3x3 stride 2 of x (H x W, zero-padded a column right and a row below) + bias: the taps of a band of output rows, one GEMM */
+static int qve_down(const QivConv *c, VkcBuf *x, int H, int W, VkcBuf *y) {
+    int C = c->cin, Co = c->cout, Ho = H / 2, Wo = W / 2;
+    size_t per_row = (size_t)Wo * 9 * C;
+    int band = (int)(QVV_TAPS / per_row);
+    if (band > 65535 / Wo) band = 65535 / Wo;
+    if (band < 1) band = 1;
+    if (band > Ho) band = Ho;
+    if (!vkc_reserve(&g_qvv.q, (size_t)band * per_row * sizeof(float), VKC_DEV)) return 0;
+    int ok = 1;
+    for (int y0 = 0; ok && y0 < Ho; y0 += band) {
+        int nb = Ho - y0 < band ? Ho - y0 : band;
+        VkcVaeS2 p = {C, H, W, Wo, y0, (int)((size_t)nb * per_row), 0, 0};
+        ok = vkc_vae_s2(x, g_qvv.q, &p) &&
+             vkc_matmul((ColiVkTensor *)c->vk, g_qvv.q, 0, y, (size_t)y0 * Wo * Co, nb * Wo) &&
+             qvv_bias(y, (size_t)y0 * Wo * Co, nb * Wo, c) && vkc_submit(0) && vkc_begin();
+    }
+    return ok;
+}
+
+/* the work, with g_qvv.prm pointing at the encoder's parameters (the helpers read it there) */
+static int qve_run(QiVaeEnc *e, const uint8_t *rgba, int H, int W, float *z) {
+    const int Z = e->z_dim, IC = e->in_ch;
+    int h = H, w = W;
+    size_t HW = (size_t)H * W;
+    float *a = qiv_alloc(HW * IC), *host = NULL;
+    if (!a) return -1;
+    #pragma omp parallel for schedule(static)
+    for (size_t p = 0; p < HW; p++)
+        for (int c = 0; c < IC; c++) a[p * IC + c] = 2.f * ((float)rgba[p * 4 + c] / 255.f) - 1.f;
+    VkcBuf *bb = qvv_map(HW * IC), *x = qvv_map(HW * e->conv_in.cout), *nx = NULL;
+    int ok = bb && x && vkc_begin() && vkc_write(bb, 0, a, HW * IC * sizeof(float)) && qvv_conv3(&e->conv_in, bb, H, W, 0, x);
+    free(a); vkc_free(bb);
+    for (int i = 0; ok && i < e->nblk; i++) {
+        const QiveBlock *bk = &e->blk[i];
+        VkcBuf *xin = x, *cur = x;
+        const int Hin = h, Win = w;
+        for (int j = 0; ok && j < bk->nres; j++) {
+            ok = (nx = qvv_resnet(&bk->res[j], cur, h, w)) != NULL;
+            if (ok) { if (cur != xin) vkc_free(cur); cur = nx; nx = NULL; }
+        }
+        if (ok && bk->down) {
+            VkcBuf *y = qvv_map((size_t)(h / 2) * (w / 2) * bk->cout);
+            ok = y && qve_down(&bk->dsc, cur, h, w, y);
+            if (cur != xin) vkc_free(cur);
+            cur = y; h /= 2; w /= 2;
+        }
+        if (ok) {   /* the pooled input, added */
+            VkcVae p = {2, bk->cin, Hin, Win, bk->down ? 2 : 1, h, w, 0, (int)((size_t)h * w * bk->cout), 0, 0, bk->cout, bk->ft};
+            ok = vkc_vae(xin, cur, NULL, &p) && vkc_submit(0) && vkc_begin();
+        }
+        if (cur != xin) vkc_free(xin);
+        x = cur;
+    }
+    HW = (size_t)h * w;
+    const int Cm = e->mid[0].cout;
+    ok = ok && (nx = qvv_resnet(&e->mid[0], x, h, w)) != NULL;
+    if (ok) { vkc_free(x); x = nx; nx = NULL; }
+    ok = ok && (host = qiv_alloc(HW * Cm)) && vkc_submit(1) && vkc_read(x, 0, host, HW * Cm * sizeof(float)) &&
+         qiv_attention_w(&e->qkv, &e->proj, e->attn_g, host, (int)HW) == 0 && vkc_begin() && vkc_write(x, 0, host, HW * Cm * sizeof(float));
+    free(host);
+    ok = ok && (nx = qvv_resnet(&e->mid[1], x, h, w)) != NULL;
+    if (ok) { vkc_free(x); x = nx; nx = NULL; }
+    VkcBuf *pre = NULL, *o = NULL, *od = NULL;
+    ok = ok && (pre = qvv_map(HW * Cm)) && (o = qvv_map(HW * 2 * Z)) && (od = vkc_buf(HW * 2 * Z * sizeof(float), VKC_DOWN)) &&
+         qvv_pre(x, pre, HW, Cm, e->g_outo) && qvv_conv3(&e->conv_out, pre, h, w, 0, o) && vkc_copy(od, 0, o, 0, HW * 2 * Z) && vkc_submit(1);
+    if (ok) {   /* quant_conv, then the posterior's mode, (latent - mean) / std, on the CPU */
+        float *q = qiv_alloc(HW * 2 * Z);
+        if (!q) ok = 0;
+        else {
+            qi_gemm(q, (const float *)vkc_ptr(od), (int)HW, &e->qc.m, e->qc.b);
+            #pragma omp parallel for schedule(static)
+            for (size_t p = 0; p < HW; p++)
+                for (int c = 0; c < Z; c++) z[p * Z + c] = (q[p * 2 * Z + c] - e->mean[c]) / e->std[c];
+            free(q);
+        }
+    }
+    vkc_free(pre); vkc_free(o); vkc_free(od); vkc_free(x);
+    if (!ok) {
+        if (vkc_lost()) qve_off("the device was lost");
+        else qve_off("a step of the encode failed (the device's memory, or a shape its ops do not take)");
+        return -1;
+    }
+    g_qve.encodes++;
+    return 0;
+}
+
+/* qive_encode on the device: 0, or -1 (z untouched or left to be redone; the CPU encodes) */
+static int qve_encode(QiVaeEnc *e, const uint8_t *rgba, int H, int W, float *z) {
+    const char *pe = getenv("COLI_VK_QI_VAEENC");
+    if ((pe && !strcmp(pe, "cpu")) || !(g_qic_on > 0 && !g_qic.failed && !g_qic.streamed) || g_qve.failed || vkc_lost() || !vkc_vae_ready() ||
+        !vkc_vae_s2_ready() || !vkc_enc_ready() || !e) return -1;
+    if (!g_qve.ok && !qve_setup(e)) return -1;
+    VkcBuf *saved = g_qvv.prm;
+    g_qvv.prm = g_qve.prm;
+    int rc = qve_run(e, rgba, H, W, z);
+    g_qvv.prm = saved;
+    return rc;
 }

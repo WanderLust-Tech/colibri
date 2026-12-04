@@ -5,6 +5,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Qwen-Image edits: the vision tower and the VAE encoder on the card
+
+The two stages of an edit that still ran on the CPU, the vision tower that reads the reference picture (3.4 to 4.7 s) and the VAE encoder that turns it into latents (1.8 s), run on the Vulkan chain (0.55 s and 0.19 s on an RTX 5090),
+the encoder with a new `chain_vae.comp` mode for its pooling shortcut. A server also keeps the tower loaded between edits. With the earlier text-encoder and prefix work a warm 768x768 edit went from 25.7 s to 7.1 s run directly
+(32 to 34 s through the router at the start of the day), the picture within 3 of 255 of the all-CPU one. `COLI_VK_QI_VIT=cpu` and `COLI_VK_QI_VAEENC=cpu` keep them on the CPU.
+[docs/qwen-image.md](docs/qwen-image.md), [docs/fork-changes.md](docs/fork-changes.md) 2.54
+
 ### Qwen-Image: the text encoder on the card
 
 The Qwen3-VL language model that reads an edit's instruction and pictures (and a render's prompt) runs on the Vulkan chain, with M-RoPE and the vision tower's deepstack features: an edit's 608-row prompt took 6.4 s on the CPU and takes 0.23 s

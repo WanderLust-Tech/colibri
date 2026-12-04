@@ -47,6 +47,7 @@ typedef struct QiVaeEnc {
     float *g_out;
     QivConv conv_out;           /* 3x3, 2*z_dim outputs: mean and log-variance */
     QivConv qc;                 /* quant_conv, 1x1, 2*z_dim -> 2*z_dim */
+    int g_outo;                 /* g_out's place in the device's parameters (qwenimage_vae_vk.h) */
     size_t wbytes;
 } QiVaeEnc;
 
@@ -249,7 +250,7 @@ static int qive_avgdown_add(float *y, const float *x, int H, int W, int cin, int
 
 /* rgba: [H][W][4] uint8, top row first. z: [H/scale][W/scale][z_dim], normalized.
  * H and W must be multiples of e->scale. Returns 0, or -1 on bad arguments / out of memory. */
-static int qive_encode(QiVaeEnc *e, const uint8_t *rgba, int H, int W, float *z){
+static int qive_encode_cpu(QiVaeEnc *e, const uint8_t *rgba, int H, int W, float *z){
     if (!e || !rgba || !z || H <= 0 || W <= 0 || H % e->scale || W % e->scale) return -1;
     const int prof = getenv("QIV_PROFILE") != NULL;
     double t0 = qiv_now(), tl = t0;
@@ -325,6 +326,29 @@ fail:
     free(a); free(x);
     fprintf(stderr, "qwenimage vae encoder: encode failed (out of memory?)\n");
     return -1;
+}
+
+#ifdef COLI_VULKAN
+static int qve_encode(QiVaeEnc *e, const uint8_t *rgba, int H, int W, float *z);   /* qwenimage_vae_vk.h */
+#endif
+/* The encoder on the device when the chain runs (qwenimage_vae_vk.h), else on the CPU; COLI_VK_QI_VAEENC_CHECK=1 runs both and prints their distance. */
+static int qive_encode(QiVaeEnc *e, const uint8_t *rgba, int H, int W, float *z){
+#ifdef COLI_VULKAN
+    if (e && rgba && z && H > 0 && W > 0 && H % e->scale == 0 && W % e->scale == 0 && qve_encode(e, rgba, H, W, z) == 0) {
+        if (getenv("COLI_VK_QI_VAEENC_CHECK")) {
+            const size_t n = (size_t)(H / e->scale) * (W / e->scale) * e->z_dim;
+            float *c = (float *)malloc(n * sizeof(float));
+            if (c && qive_encode_cpu(e, rgba, H, W, c) == 0) {
+                double en = 0, wn = 0, mx = 0;
+                for (size_t i = 0; i < n; i++) { double d = (double)z[i] - c[i]; en += d * d; wn += (double)c[i] * c[i]; if (fabs(d) > mx) mx = fabs(d); }
+                fprintf(stderr, "[qwenimage] vae encoder check: the device against the CPU, rel %.3e, max|err| %.3e over %zu latents\n", sqrt(en / (wn > 0 ? wn : 1)), mx, n);
+            }
+            free(c);
+        }
+        return 0;
+    }
+#endif
+    return qive_encode_cpu(e, rgba, H, W, z);
 }
 
 #endif

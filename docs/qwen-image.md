@@ -424,6 +424,22 @@ prompt went from 6.4 s (13 s on a busier moment) to 0.23 s, a render's encode fr
 to 14.9 s; the edit's picture is 65.9 dB from the CPU encoder's (at most 2 of 255), the renders' 64.0 and 56.8 dB. The hidden states differ from
 the CPU's by 1.7e-3 relative on the real model (3.4e-7 on the tiny one, which has two pictures and deepstack): 36 layers and a few outlier channels.
 
+The vision tower (27 blocks, 576 tokens at 768x768) runs on the device too (`qvt_run` in `qwenimage_chain.h`), the way `joycaption_vis.h` runs SigLIP's
+(the same 1152-wide, 16-head, 72-wide-head shapes): the patches as the rows of the patch matrix, the position embedding (bilinear over the learned
+grid) added from the host, then per block a LayerNorm with weight and bias, the fused q/k/v matmul and its bias (one `[3 hidden]` row a token), the
+2-D rotary (the host's cos/sin table), the full attention (`vkc_enc_attn`), the projection, a LayerNorm and the tanh-GELU MLP, with the blocks the
+deepstack reads and the last coming down as they are; the mergers (a LayerNorm over groups of four tokens, 4608 wide, past the device norm's 4096,
+and two matrices) run on the CPU. The weights stay bf16 (1.1 GB, up once) and a server keeps the tower loaded between edits now (a load from disk was
+0.5 s an edit). `COLI_VK_QI_VIT=cpu` keeps it on the CPU, `COLI_VK_QI_VIT_CHECK=1` prints the distance (7e-6 relative on the real model).
+The VAE encoder runs on the device (`qve_encode` in `qwenimage_vae_vk.h`): the decoder's resnet and convolution helpers on the encoder's own
+parameters, FLUX.2's stride-2 taps (`vkc_vae_s2`) for the down convolutions, and `chain_vae.comp`'s new mode 2 for the AvgDown3D shortcut (the pooled
+input added to each down block's output); the mid block's single-head attention stays on the CPU between the two mid resnets, as in the decoder.
+`COLI_VK_QI_VAEENC=cpu` keeps it on the CPU, `COLI_VK_QI_VAEENC_CHECK=1` prints the distance (2.5e-6 relative on the real model).
+Run directly on an RTX 5090, a 768x768 edit of a 1024 picture, warm: vision tower 3.4 s to 0.55 s, VAE encoder 1.8 s to 0.19 s, the encode as a whole
+(vision tower, text encoder 0.23 s, VAE encoder, reference prefix 1.1 s) 2.1 s, the edit 25.7 s at the start of 2026-12-04 to 7.1 s (4.3 s of it the
+8 denoising steps, 0.6 s the decode); the first edit after a start pays the uploads (about 2 s for the text encoder's weights, 0.3 s the tower's, 0.7 s the
+encoder's). The picture with everything on the device is 68.8 dB from the one with everything on the CPU (at most 3 of 255).
+
 Measured on a Radeon 780M (an integrated GPU sharing the RAM of the 8-core Zen 4
 above), 8 steps:
 

@@ -1495,11 +1495,11 @@ static int engine_edit_prefix(Engine *e, const char *prompt, const EditPic *src,
         goto out;
     }
     /* the language model and the vision tower, together */
-    if (qivt_config(&e->vit, e->model, 0) != 0) { snprintf(msg, msgn, "this checkpoint's vision tower is not one the engine reads"); goto out; }
+    if (!e->vit.loaded && qivt_config(&e->vit, e->model, 0) != 0) { snprintf(msg, msgn, "this checkpoint's vision tower is not one the engine reads"); goto out; }
     qivt_load(&e->vit, e->model);
     te_load(&e->te, e->model);
     emb = te_encode_edit(&e->te, &e->vit, prompt, pic, nsrc, &Lv, &mask, msg, msgn);
-    qivt_free(&e->vit);
+    if (!e->te_resident) qivt_free(&e->vit);      /* a server keeps it (1.1 GB, and its copy on the device): a load from disk is 0.5 s an edit */
     if (!e->te_resident) te_unload(&e->te);
     if (!emb) goto out;
     {

@@ -13,6 +13,11 @@
 // mode 1, the DupUp3D shortcut of an upsampling block, added: for output pixel p of the
 //   band and channel o < Co, o[o_off + p*Co + o] += x[x_off + src*dupC + tab[o*4 + s]],
 //   src = (row >> 1)*(Wo >> 1) + (column >> 1), s = (row & 1)*2 + (column & 1).
+// mode 2, the shortcut of an encoder's down block (AvgDown3D of one frame), added: x is the block's input (C channels, H x W),
+//   the output map is Ho x Wo = H/fs x W/fs (fs = up, 1 or 2) with Co channels, ft = dupC (AvgDown3D's factor_t, 1 or 2); with
+//   factor = ft*fs*fs and group = C*factor/Co, output channel o averages the channels ch = o*group + g of the folded input
+//   (c = ch/factor, s = ch%factor, t = s/(fs*fs), r = s%(fs*fs)); taps with t != ft-1 are the padded zero frame and add nothing
+//   but stay in the divisor: o[o_off + p*Co + o] += (sum over g of x[x_off + ((py*fs + r/fs)*W + px*fs + r%fs)*C + c]) / group.
 layout(local_size_x = 256) in;
 
 layout(std430, binding = 0) readonly buffer XB { float x[]; };
@@ -35,10 +40,22 @@ void main() {
         if (sy >= 0 && sy < p.Ho && sx >= 0 && sx < p.Wo)
             v = x[p.x_off + ((sy >> p.up) * p.W + (sx >> p.up)) * p.C + c];
         o[p.o_off + i] = v;
-    } else {
+    } else if (p.mode == 1) {
         int px = i / p.Co, oc = i - px * p.Co;
         int row = p.y0 + px / p.Wo, col = px - (px / p.Wo) * p.Wo;
         int src = (row >> 1) * (p.Wo >> 1) + (col >> 1), s = (row & 1) * 2 + (col & 1);
         o[p.o_off + i] += x[p.x_off + src * p.dupC + tab[oc * 4 + s]];
+    } else {
+        int fs = p.up, ft = p.dupC, factor = ft * fs * fs, group = p.C * factor / p.Co;
+        int px = i / p.Co, oc = i - px * p.Co;
+        int py = px / p.Wo, pxx = px - py * p.Wo;
+        float acc = 0.0;
+        for (int g = 0; g < group; g++) {
+            int ch = oc * group + g, c = ch / factor, s = ch - c * factor;
+            int t = s / (fs * fs), r = s - t * (fs * fs);
+            if (t != ft - 1) continue;
+            acc += x[p.x_off + ((py * fs + r / fs) * p.W + pxx * fs + (r - (r / fs) * fs)) * p.C + c];
+        }
+        o[p.o_off + i] += acc / float(group);
     }
 }
