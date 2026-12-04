@@ -1817,10 +1817,15 @@ long long vkc_attn_slice_budget(void) { return attn_slice_budget(); }
  * a block on a 780M, past a driver's job timeout. A discrete GPU slices at 2^36 of those (about a 0.3 s submission of the f32 kernel on a card that
  * does one TFLOP/s, and nothing at all for a 4608-token FLUX.2 or Z-Image step): the Windows default of 2^30 cut a 1024 x 1024 step's attention into
  * slices of 64 rows, 24 to 30 workgroups each on a card of 170 multiprocessors, and every attention kernel ran at a seventh of its speed. */
+/* COLI_VK_ATTN_SLICE_DIFF, when set, is the diffusion chains' own budget (0 = never) and wins over everything. COLI_VK_ATTN_SLICE does not reach a
+ * discrete GPU's diffusion step: it exists for Qwen3.6's 150K-token chats (the router's restart script sets it for every model it starts), and
+ * honoring it here made every Z-Image and Qwen-Image step run in 64-row slices, 4.3 s a step against 2.0. */
 int vkc_attn_full_slice(int S, int T, int H, int hd) {
-    const char *e = getenv("COLI_VK_ATTN_SLICE");
-    long long b = attn_slice_budget();
-    if (!(e && *e) && vkc_ready() && !KC.core.integrated) b = 1LL << 36;
+    const char *e = getenv("COLI_VK_ATTN_SLICE_DIFF");
+    long long b;
+    if (e && *e) b = atoll(e) < 0 ? 0 : atoll(e);
+    else if (vkc_ready() && !KC.core.integrated) b = 1LL << 36;
+    else b = attn_slice_budget();
     if (b <= 0 || S < 1) return S;
     long long per = (long long)T * H * hd, rr = per > 0 ? b / per / 16 * 16 : S;
     if (rr < 16) rr = 16;

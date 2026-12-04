@@ -455,15 +455,25 @@ static void test_attn_full_k(int S, int T, int H, int hd, int coop, float qm) {
 /* the rows a slice of a diffusion attention takes (vkc_attn_full_slice): an explicit budget is the chains' own sum, 0 is no slicing, and with none
  * set a discrete GPU takes whole slices at a 4608-token step (the budget's rows were 64 on Windows, a grid of 24 workgroups) */
 static void test_attn_full_slice(void) {
-    setenv("COLI_VK_ATTN_SLICE", "4294967296", 1);
+    setenv("COLI_VK_ATTN_SLICE_DIFF", "4294967296", 1);
     CHECK(vkc_attn_full_slice(4608, 4608, 24, 128) == 288, "slice rows at the 2^32 budget: %d", vkc_attn_full_slice(4608, 4608, 24, 128));
     CHECK(vkc_attn_full_slice(100, 4608, 24, 128) == 100, "a short step is one slice");
     CHECK(vkc_attn_full_slice(4608, 1000000, 64, 128) == 16, "a floor of 16 rows");
-    setenv("COLI_VK_ATTN_SLICE", "0", 1);
+    setenv("COLI_VK_ATTN_SLICE_DIFF", "0", 1);
     CHECK(vkc_attn_full_slice(4608, 4608, 24, 128) == 4608, "budget 0: no slicing");
-    unsetenv("COLI_VK_ATTN_SLICE");
+    unsetenv("COLI_VK_ATTN_SLICE_DIFF");
     int r = vkc_attn_full_slice(4608, 4608, 24, 128);
     CHECK(r == 4608 || (r >= 16 && r % 16 == 0), "no budget set: %d rows", r);
+    /* the chat budget (the router sets it for every model) does not slice a discrete GPU's diffusion step */
+    setenv("COLI_VK_ATTN_SLICE", "1073741824", 1);
+    int r2 = vkc_attn_full_slice(4608, 4608, 24, 128);
+    /* (2^30 is Windows' default: with the variable set or not, a discrete GPU gives the same whole step, an integrated one the same slices) */
+#ifdef _WIN32
+    CHECK(r2 == r, "COLI_VK_ATTN_SLICE 2^30 gives %d rows, unset %d", r2, r);
+#else
+    CHECK(r2 == 4608 || r2 == 64 || r2 >= 16, "COLI_VK_ATTN_SLICE 2^30: %d rows", r2);
+#endif
+    unsetenv("COLI_VK_ATTN_SLICE");
 }
 
 /* MiMo's attention (vkc_attn_w): row s at pos = pos_base + s sees the positions

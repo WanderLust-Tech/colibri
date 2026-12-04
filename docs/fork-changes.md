@@ -910,6 +910,10 @@ Responses API to chat completions, which is all Codex speaks; the fork's `coli l
   decoder caught (the shift, a mid resnet, the mid attention, a shortcut, the SiLU of the last norm, a bias, an up block's resnets, the upsample, the groups, the shortcut's bias,
   the channel order).
 
+### 2.50 The diffusion chains ignore the chat slice budget (`main`, 2026-12-03)
+
+- Found on deploying 2.49: through the router a Z-Image step took 4.3 s (the 2.48 figure is 2.0). `restart-colibri.ps1` sets `COLI_VK_ATTN_SLICE=2^30` for every model it starts (it is there for Qwen3.6's 150K-token chats), and `vkc_attn_full_slice` took any explicit value as the diffusion budget, so the router's engines cut every attention into 64-row slices: the flash gain of 2.48 had not reached the live Z-Image and Qwen-Image. A discrete GPU now ignores `COLI_VK_ATTN_SLICE` for a diffusion step; `COLI_VK_ATTN_SLICE_DIFF` is the diffusion budget, when one is wanted. Integrated GPUs are unchanged.
+
 ### 2.48 Flash attention for the diffusion engines (`main`, 2026-12-03; pushed (`32003785`) and live)
 
 - **The kernel** (`shaders/chain_attn_fa.comp`, `chain_attn_cvt.comp`, `vkc_attn_full_flash`): a diffusion step's attention, every row over every row, as one-pass flash
