@@ -234,6 +234,24 @@ def main():
             keep(f"text_hs{li}", hsl[0].numpy())
         keep("ids_text", ids2[0].numpy().astype(np.int64))
         keep("logits_text", out2.logits[0].numpy())
+        # two pictures in two turns (the oracle's multi-picture stage): the processor expands each marker block to 16 placeholders
+        low2 = (np.random.RandomState(SEED + 1).rand(7, 9, 3) * 255).astype(np.uint8)
+        pic2 = Image.fromarray(low2, "RGB").resize((64, 80), Image.BICUBIC)
+        convo3 = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": PROMPT},
+                  {"role": "assistant", "content": "the snow showed the sneer"}, {"role": "user", "content": "and this one"}]
+        text3 = proc.apply_chat_template(convo3, tokenize=False, add_generation_prompt=True)
+        in3 = proc(text=[text3], images=[pic, pic2], return_tensors="pt")
+        ids3 = in3["input_ids"][0]
+        assert int((ids3 == IMAGE_ID).sum()) == 32, "two pictures must make 32 placeholders"
+        keep("pixel_values_multi", in3["pixel_values"].numpy())            # [2, 3, H, W]
+        keep("input_ids_multi", ids3.numpy().astype(np.int64))
+        out3 = model(**in3)
+        keep("logits_multi", out3.logits[0].numpy())
+        gen3 = model.generate(**in3, max_new_tokens=6, min_new_tokens=6, do_sample=False)
+        new3 = gen3[0, ids3.shape[0]:]
+        keep("gen_ids_multi", new3.numpy().astype(np.int64))
+        tf3 = model(input_ids=gen3, attention_mask=torch.ones_like(gen3), pixel_values=in3["pixel_values"])
+        keep("logits_gen_multi", tf3.logits[0, ids3.shape[0] - 1:-1].numpy())
     # tokenizer cases (BOS is added by the post-processor; the engine is handed rendered text that carries its own)
     cases = []
     for s in TOK_CASES:

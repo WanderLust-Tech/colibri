@@ -27,18 +27,20 @@ except ImportError:                                   # pragma: no cover
 GOLDEN = json.loads((HERE / "llava_chat_golden.json").read_text(encoding="utf-8"))
 
 
-def with_picture(messages, tokens=3):
+def with_picture(messages, tokens=3, every_user_turn=False):
     out = [dict(m) for m in messages]
-    first = next(i for i, m in enumerate(out) if m["role"] == "user")
-    out[first]["content"] = [{"type": "image_url", "image_url": {"url": "x"}, "_soft_tokens": tokens},
-                             {"type": "text", "text": messages[first]["content"]}]
+    users = [i for i, m in enumerate(out) if m["role"] == "user"]
+    for i in users if every_user_turn else users[:1]:
+        out[i]["content"] = [{"type": "image_url", "image_url": {"url": "x"}, "_soft_tokens": tokens},
+                             {"type": "text", "text": messages[i]["content"]}]
     return out
 
 
 class Template(unittest.TestCase):
     def test_a_picture_turn_is_the_releases_template_byte_for_byte(self):
         for case in GOLDEN:
-            self.assertEqual(llava_chat.render(with_picture(case["messages"])), case["hf"], case["messages"])
+            every = case.get("every_user_turn", False)
+            self.assertEqual(llava_chat.render(with_picture(case["messages"], every_user_turn=every)), case["hf"], case["messages"])
 
     def test_the_picture_token_count_is_the_engines(self):
         text = llava_chat.render(with_picture(GOLDEN[0]["messages"], tokens=729))
@@ -65,13 +67,46 @@ class Template(unittest.TestCase):
         self.assertIn(llava_chat.IMAGE_END + "Caption this<|eot_id|>", text)
         self.assertEqual(text.count(llava_chat.IMAGE_TOKEN), 2)
 
+    def test_several_pictures_in_a_message_each_get_their_markers_in_order_before_the_words(self):
+        small, large = {"type": "image_url", "_soft_tokens": 2}, {"type": "image_url", "_soft_tokens": 3}
+        text = llava_chat.render([{"role": "user", "content": [{"type": "text", "text": "Compare them."}, small, large]}])
+        block = lambda n: llava_chat.IMAGE_BEGIN + llava_chat.IMAGE_TOKEN * n + llava_chat.IMAGE_END
+        self.assertIn("<|end_header_id|>" + chr(10) * 2 + block(2) + block(3) + "Compare them.<|eot_id|>", text)
+
+    def test_a_picture_in_a_later_turn_is_read_where_that_turn_begins(self):
+        pic = {"type": "image_url", "_soft_tokens": 2}
+        messages = [{"role": "user", "content": [pic, {"type": "text", "text": "One."}]}, {"role": "assistant", "content": "A cat."},
+                    {"role": "user", "content": "Why?"}, {"role": "assistant", "content": "Fur."},
+                    {"role": "user", "content": [{"type": "text", "text": "And this?"}, pic]}]
+        text = llava_chat.render(messages)
+        self.assertEqual(text.count(llava_chat.IMAGE_BEGIN), 2)
+        self.assertIn("Why?<|eot_id|>", text)                    # a turn with no picture carries no markers
+        self.assertTrue(text.index("Why?") > text.index(llava_chat.IMAGE_END) and
+                        text.rindex(llava_chat.IMAGE_BEGIN) > text.index("Fur."))
+
+    def test_the_users_own_picture_token_is_dropped_with_or_without_a_picture(self):
+        text = llava_chat.render([{"role": "user", "content": "a" + llava_chat.IMAGE_TOKEN + "b"}])
+        self.assertNotIn(llava_chat.IMAGE_TOKEN, text)
+        self.assertIn("ab<|eot_id|>", text)
+
+    def test_the_most_it_takes_is_rendered(self):
+        pic = {"type": "image_url", "_soft_tokens": 2}
+        text = llava_chat.render([{"role": "user", "content": [pic] * llava_chat.MAX_PICTURES}])
+        self.assertEqual(text.count(llava_chat.IMAGE_BEGIN), llava_chat.MAX_PICTURES)
+
+    def test_the_limit_is_the_engines(self):
+        import re
+        source = (HERE.parent / "joycaption.c").read_text(encoding="utf-8")
+        self.assertEqual(llava_chat.MAX_PICTURES, int(re.search(r"#define MAX_PICS (\d+)", source).group(1)))
+
     def test_what_it_refuses(self):
         pic = {"type": "image_url", "_soft_tokens": 3}
         for bad, code in (
-                ([{"role": "user", "content": [pic, pic]}], "unsupported_content_order"),
-                ([{"role": "user", "content": "a"}, {"role": "assistant", "content": "b"},
-                  {"role": "user", "content": [pic]}], "unsupported_content_order"),
+                ([{"role": "user", "content": [pic] * (llava_chat.MAX_PICTURES + 1)}], "too_many_images"),
+                ([{"role": "user", "content": [pic]}, {"role": "assistant", "content": "b"},
+                  {"role": "user", "content": [pic] * llava_chat.MAX_PICTURES}], "too_many_images"),
                 ([{"role": "assistant", "content": [pic]}], "unsupported_content_order"),
+                ([{"role": "system", "content": [pic]}, {"role": "user", "content": "x"}], "unsupported_content_order"),
                 ([{"role": "tool", "content": "x"}], "invalid_request"),
                 ([], "invalid_request")):
             with self.assertRaises(llava_chat.ChatError) as caught:

@@ -51,5 +51,53 @@
    }
   ],
   "hf": "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\nCutting Knowledge Date: December 2023\nToday Date: 26 July 2024\n\n<|eot_id|><|start_header_id|>user<|end_header_id|>\n\n<|reserved_special_token_70|><|reserved_special_token_69|><|reserved_special_token_69|><|reserved_special_token_69|><|reserved_special_token_71|>x\ny\n\nz<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
+ },
+ {
+  "messages": [
+   {
+    "role": "user",
+    "content": "Caption this."
+   },
+   {
+    "role": "assistant",
+    "content": "A cat on a mat."
+   },
+   {
+    "role": "user",
+    "content": "And this one?"
+   }
+  ],
+  "hf": "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\nCutting Knowledge Date: December 2023\nToday Date: 26 July 2024\n\n<|eot_id|><|start_header_id|>user<|end_header_id|>\n\n<|reserved_special_token_70|><|reserved_special_token_69|><|reserved_special_token_69|><|reserved_special_token_69|><|reserved_special_token_71|>Caption this.<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\nA cat on a mat.<|eot_id|><|start_header_id|>user<|end_header_id|>\n\n<|reserved_special_token_70|><|reserved_special_token_69|><|reserved_special_token_69|><|reserved_special_token_69|><|reserved_special_token_71|>And this one?<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n",
+  "every_user_turn": true
+ },
+ {
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a helpful image captioner."
+   },
+   {
+    "role": "user",
+    "content": "First."
+   },
+   {
+    "role": "assistant",
+    "content": "One."
+   },
+   {
+    "role": "user",
+    "content": "Second."
+   },
+   {
+    "role": "assistant",
+    "content": "Two."
+   },
+   {
+    "role": "user",
+    "content": "Third."
+   }
+  ],
+  "hf": "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\nCutting Knowledge Date: December 2023\nToday Date: 26 July 2024\n\nYou are a helpful image captioner.<|eot_id|><|start_header_id|>user<|end_header_id|>\n\n<|reserved_special_token_70|><|reserved_special_token_69|><|reserved_special_token_69|><|reserved_special_token_69|><|reserved_special_token_71|>First.<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\nOne.<|eot_id|><|start_header_id|>user<|end_header_id|>\n\n<|reserved_special_token_70|><|reserved_special_token_69|><|reserved_special_token_69|><|reserved_special_token_69|><|reserved_special_token_71|>Second.<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\nTwo.<|eot_id|><|start_header_id|>user<|end_header_id|>\n\n<|reserved_special_token_70|><|reserved_special_token_69|><|reserved_special_token_69|><|reserved_special_token_69|><|reserved_special_token_71|>Third.<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n",
+  "every_user_turn": true
  }
 ]

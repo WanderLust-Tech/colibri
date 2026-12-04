@@ -14,8 +14,12 @@ it is, and expands the picture token to as many as the engine says a picture mak
 
 Where it differs from the release's template, on purpose: a request with no picture gets no markers (the template inserts them
 whatever the request, because the model was trained on captions only; a plain conversation is a better prompt than markers
-that promise a picture that is not there). A picture is read once and where the template puts it, at the start of the first
-user message, whatever the order of the parts; a second picture is refused."""
+that promise a picture that is not there). A message's pictures are read where the template puts a picture, at the start of
+the user message that holds them, whatever the order of the parts: one set of markers each, in the order they came. (The
+release's template writes markers into every user turn, picture or not; this writes them where there is a picture.) The model
+was trained on one picture a conversation. Several are something the engine carries (each picture's rows keyed by the
+picture, prefix reuse through them) and the model may or may not make sense of; a prompt can say "the first picture", "the
+second". At most MAX_PICTURES, the engine's own limit (its CAPS `max_images`)."""
 
 BOS = "<|begin_of_text|>"
 EOT = "<|eot_id|>"
@@ -27,6 +31,7 @@ SYSTEM_HEADER = ("<|start_header_id|>system<|end_header_id|>\n\n"
                  "Cutting Knowledge Date: December 2023\nToday Date: " + DATE + "\n\n")
 GENERATION_CUE = "<|start_header_id|>assistant<|end_header_id|>\n\n"
 ROLES = ("system", "user", "assistant")
+MAX_PICTURES = 8                 # joycaption.c MAX_PICS; the engine says it in its CAPS line (max_images), a test holds the two together
 
 
 class ChatError(ValueError):
@@ -64,18 +69,18 @@ def _pictures_of(message):
     return [part for part in content if isinstance(part, dict) and part.get("type") in ("image_url", "input_image")]
 
 
-def render(messages, add_generation_prompt=True):
+def render(messages, add_generation_prompt=True, max_pictures=MAX_PICTURES):
     """The prompt text for a list of OpenAI-style messages. A picture part carries `_soft_tokens`, how many picture tokens it
     makes (the engine's `img_tokens`, put there by the gateway's expand_joycaption_images); without it, 729 (the real model's)."""
     if not isinstance(messages, list) or not messages:
         raise ChatError("`messages` must be a non-empty list.")
     pictures = [(i, p) for i, m in enumerate(messages) if isinstance(m, dict) for p in _pictures_of(m)]
-    if len(pictures) > 1:
-        raise ChatError("this model reads one picture per conversation.", code="unsupported_content_order")
-    if pictures:
-        first_user = next((i for i, m in enumerate(messages) if isinstance(m, dict) and m.get("role") == "user"), None)
-        if pictures[0][0] != first_user:
-            raise ChatError("the picture must be in the first user message: that is where this model's template puts it.",
+    if len(pictures) > max_pictures:
+        raise ChatError(f"this model reads at most {max_pictures} pictures in a conversation ({len(pictures)} were sent).",
+                        code="too_many_images")
+    for index, _ in pictures:
+        if messages[index].get("role") != "user":
+            raise ChatError("a picture belongs in a user message: that is where this model's template puts it.",
                             code="unsupported_content_order")
     rest = list(messages)
     system = ""
@@ -83,17 +88,18 @@ def render(messages, add_generation_prompt=True):
         system = _text_of(rest[0])
         rest = rest[1:]
     out = [BOS, SYSTEM_HEADER, system, EOT]
-    first_user = True
     for message in rest:
         if not isinstance(message, dict) or message.get("role") not in ROLES:
             role = message.get("role") if isinstance(message, dict) else None
             raise ChatError(f"unsupported message role {role!r}: this model takes system, user and assistant turns.")
         text = _text_of(message)
         role = message["role"]
-        if role == "user" and first_user:
-            first_user = False
-            marks = IMAGE_BEGIN + IMAGE_TOKEN * int(pictures[0][1].get("_soft_tokens") or 729) + IMAGE_END if pictures else ""
-            out.append("<|start_header_id|>user<|end_header_id|>\n\n" + marks + text.replace(IMAGE_TOKEN, "").lstrip() + EOT)
+        held = _pictures_of(message)
+        if role == "user":
+            text = text.replace(IMAGE_TOKEN, "")              # a picture token a user typed is not a picture
+        if held:
+            marks = "".join(IMAGE_BEGIN + IMAGE_TOKEN * int(part.get("_soft_tokens") or 729) + IMAGE_END for part in held)
+            out.append("<|start_header_id|>user<|end_header_id|>\n\n" + marks + text.lstrip() + EOT)
         else:
             out.append("<|start_header_id|>" + role + "<|end_header_id|>\n\n" + text + EOT)
     if add_generation_prompt:

@@ -58,14 +58,22 @@ in the [JoyCaption README](https://github.com/fpgaminer/joycaption#how-to-prompt
 
 ### What the gateway does with a request
 
-- The chat template is the release's own (`llava_chat.py`): Llama 3 turns under a system turn with a fixed date; the picture's
-  markers and its 729 tokens go at the start of the first user message, wherever the picture is among the parts. A request
+- The chat template is the release's own (`llava_chat.py`): Llama 3 turns under a system turn with a fixed date; a picture's
+  markers and its 729 tokens go at the start of the user message that holds it, wherever the picture is among the parts. A request
   with no system message gets an empty one, as the release's template does.
-- **One picture per conversation, in the first user message.** A second picture, or one in a later turn, is refused with a 400.
+- **Up to 8 pictures** (the engine's `MAX_PICS`, in its `CAPS` line as `max_images`), in user messages: in one message, or one to a later
+  turn. Each picture gets its own markers, in the order the pictures came, ahead of that message's words; the engine reads each through
+  the tower once and keeps its rows keyed by the picture. More than 8 is a 400 (`too_many_images`) before any picture is decoded, and a
+  picture in a system or assistant message a 400 (`unsupported_content_order`). **The model was trained on one picture a conversation**
+  (see "Several pictures, and JSON mode" below for what it does with more).
 - A request **with no picture** is a plain Llama 3 conversation: the template inserts the picture's markers whatever the
   request, because the model only ever saw captioning, but markers that promise a picture that is not there are a worse prompt
   than none. The model can chat this way; it is a captioner first.
-- No tools, no JSON mode, no thinking: a request with `tools` is refused (400, `unsupported_parameter`).
+- **JSON mode**: `response_format` of `json_object`, `json_schema` or `gbnf` limits the answer to the grammar, as on Gemma 4 and Qwen3.6
+  ([json-mode.md](json-mode.md)): the engine's `CAPS` line says `grammar=1`, the grammar travels on `SUBMIT` after the prompt, and
+  only tokens that keep the answer inside it are chosen (`constrain.h`; the vocabulary is built from the tokenizer, the end-of-turn
+  tokens end the answer only where the grammar can, special tokens are never chosen). It works with a picture and with several.
+- No tools and no thinking: a request with `tools` is refused (400, `unsupported_parameter`).
 - A picture is prepared by `tools/llava_image.py`: converted to RGB (through RGBA, composited onto white, as the processor does),
   squashed to 384 x 384 with Pillow's Lanczos, sent to the engine as 442,368 bytes. The engine does the last step, `(x/255 - 0.5)/0.5`.
 
@@ -94,9 +102,9 @@ The checkpoint is read where it lies (sharded safetensors, no conversion step) a
   2048 positions, so prefix reuse, a rewind and the CPU path see what they always saw. `JC_VK_CHAIN=0` (or `COLI_VK_CHAIN=0`) keeps the
   matrices going to the card one by one. A step the chain declines (no room for the mirror, a device lost) runs on the CPU and the
   conversation goes on.
-- **Serving** (`docs/serve_protocol.md`): the mux protocol of the other chat engines. `CAPS vision=1 img_tokens=729 ctx=N`; an
-  `IMAGE <id> 442368 27 27` frame of RGB bytes before the `SUBMIT`; the prompt's picture-token run must be exactly the tokens a
-  picture makes. Every prompt row is keyed (token id, or for the picture's rows a hash of its pixels), so a conversation that
+- **Serving** (`docs/serve_protocol.md`): the mux protocol of the other chat engines. `CAPS vision=1 img_tokens=729 max_images=8 grammar=1 ctx=N`; one
+  `IMAGE <id> 442368 27 27` frame of RGB bytes per picture before the `SUBMIT`, in the order of the prompt's runs; each run of picture tokens must be exactly the tokens a
+  picture makes, and the runs and the pictures must match in number. Every prompt row is keyed (token id, or for the picture's rows a hash of its pixels), so a conversation that
   continues keeps its KV state, a picture is kept whole or not at all, and the same words after another picture read only what
   follows the divergence. Prompt chunks of 256; a picture goes through the tower once, as its own turn of the loop.
 - **Tokenizer**: `tok.h`'s byte-level BPE with Llama 3's split pattern, as the other engines use it.
@@ -104,6 +112,24 @@ The checkpoint is read where it lies (sharded safetensors, no conversion step) a
 Settings (environment of the engine): `JC_BITS=8|16|32`, `CTX` (context, default 8192), `KV_SLOTS` (conversations), `JC_TOP_K`,
 `JC_PROF=1` (where the time goes), `COLI_KV_PREFIX=0` (no reuse), `SEED`. By hand: `joycaption --model DIR --pic IMG.rgb --prompt "..."`
 (`IMG.rgb` is 384 x 384 x 3 raw bytes), and `joycaption --model DIR --ref REFDIR` for the oracle.
+
+## Several pictures, and JSON mode
+
+**Several pictures** work in the engine, held to transformers (below). What the *model* does with them is another matter: JoyCaption was
+trained on one picture a conversation, and on the real model it does not keep two pictures apart. A lighthouse photo and a drawn red barn
+under a blue sky, sent together with "describe the first picture, then the second": both answers describe a red lighthouse with a white door,
+with the barn's green grass and yellow sun mixed in; swapped, the same; "which picture has a barn?" answered "neither"; "one caption that covers
+both pictures" gave one caption of the lighthouse with the sun and the grass. Writing "Picture 1:" and "Picture 2:" before each picture's markers separated them a
+little (the second answer got the barn's flat style and green hill, still with a lighthouse), which is not what the gateway writes: it puts a
+message's pictures first, as the release's template does for one. A picture in a later turn is read, and the first turn's caption pulls the
+second's towards it. So: use several pictures for one caption of a set, or to compare roughly; do not rely on it to say which picture holds what.
+For separate captions, send separate conversations; the KV cache keeps nothing of the other picture.
+
+**JSON mode** is the part that works as it does on the other engines, and it works on the real model with a picture: a schema of
+`caption` (string), `mood` (string) and `tags` (array of strings) over the drawn barn answered, in 62 tokens, `{"caption": "Simple digital illustration of a
+red house with a white door, green grass, blue sky, and yellow sun.", "mood": "Sunny", "tags": ["digital art", "simple illustration", "house", ...]}`; two pictures and
+a schema of `first` and `second` gave both keys, parsed. Ask for the shape in the prompt as well as in the schema (the grammar decides what is allowed, the prompt what the model
+means to say), and give the schema's keys names that say what goes in them.
 
 ## Held to transformers
 
@@ -122,12 +148,14 @@ disk. `joycaption --model DIR --ref DIR/ref` compares every stage:
 | the same prompt in chunks (the serve loop's way) | rel 4e-7 |
 | 10 decode steps on the KV cache | rel 1e-6, greedy tokens identical |
 | a prompt with no picture, with layer 0's attention and MLP on the way | rel 4e-7 |
+| two pictures in two turns (the second a different size): every position's logits, in chunks that cut both pictures, 6 decode steps | rel 6e-7 to 1e-6, greedy tokens identical |
 | int8 weights | logits rel 1.4e-2 (the quantization) |
 
-It is the CI job `joycaption-tiny-check`, with 8 serve tests (`tests/test_joycaption_engine_serve.py`: the handshake, a stable greedy
-reply, a picture that changes the reply and another that changes it again, KV reuse and what a different picture keeps, refusals that
-leave the engine ready, two conversations, a prompt that does not fit, EOF), the gateway tests (`tests/test_joycaption_gateway.py`)
-and 40 mutations of the engine, 13 of the tower on the card (two survive, both equivalent: a key's bias adds one constant to a query's scores and softmax
+It is the CI job `joycaption-tiny-check`, with 16 serve tests (`tests/test_joycaption_engine_serve.py`: the handshake, a stable greedy
+reply, a picture that changes the reply and another that changes it again, two pictures (their order and each one part of the prompt), KV reuse and what a different
+picture keeps, the most it takes, pictures and runs that must match, JSON inside a schema with no picture, one and two, with a grammar of the caller's own and with a sampled
+answer, a grammar that does not compile, refusals that leave the engine ready, two conversations, a prompt that does not fit, EOF), the gateway tests (`tests/test_joycaption_gateway.py`)
+and 40 mutations of the engine, 15 of the several-pictures and grammar code (all caught), 10 of the gateway's template and limits (all caught), 13 of the tower on the card (two survive, both equivalent: a key's bias adds one constant to a query's scores and softmax
 does not see it, and the first-token drop is for a strategy the fixture does not use), 15 more of the chain (a wrong rope position, keys not rotated, the attention's base, values cached at the wrong place or
 layer, SwiGLU as an add, a norm weight, the final norm's row, a dropped residual, the host's rows, the scale, a mirror upload skipped, an owner change
 not noticed, a CPU step that does not lower the mirror) all caught, and the oracle and the serve tests also run on the card (`COLI_VULKAN=1`: the chain's
@@ -153,6 +181,6 @@ tokens reused (`usage.prompt_tokens_details.cached_tokens`): the picture's rows 
   head walking the positions), the int8 GEMVs 586 and the prompt's GEMMs 264. The engine now sets `COLI_VK_ATTN_DEC=2` (the decode attention in blocks of
   positions, Gemma 4's), which takes the attention to 251 ms with the same caption word for word; what is left is the GEMVs, the head matmul (about 0.5 ms a token)
   and the many small submissions.
-- No grammar (JSON mode), no tools, no logprobs, no batching of conversations in one decode step (several `KV_SLOTS` take turns).
-- One picture per conversation; the context window is f32 keys and values (2 GB at 8192 tokens).
+- No tools, no logprobs, no batching of conversations in one decode step (several `KV_SLOTS` take turns).
+- A picture costs 729 positions: 8 of them are 5,832 of the default 8,192 (`CTX`); the context window is f32 keys and values (2 GB at 8192 tokens).
 - No float32 reference of the 8.5B (it needs 34 GB of RAM): the real model is held to a bf16 `transformers` run and the tiny one to float32.

@@ -5,6 +5,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### JoyCaption: JSON mode and several pictures
+
+`response_format` (`json_object`, `json_schema`, `gbnf`) limits JoyCaption's answer to the grammar, with a picture or without, and a conversation may carry up to 8 pictures, each read at the start of the
+message it came in. The engine reads two pictures to transformers' own logits (6e-7); the model, trained on one picture a conversation, tends to mix several together.
+[docs/joycaption.md](docs/joycaption.md), [docs/json-mode.md](docs/json-mode.md)
+
 ### JoyCaption's vision tower on the card
 
 The SigLIP tower and the projector run on the Vulkan card as one chain (the decision engines' encoder ops: layer norms, the matmuls, the attention of every

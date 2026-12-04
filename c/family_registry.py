@@ -1682,7 +1682,7 @@ FAMILIES = (
         dense_load_ratio=lambda on_disk: on_disk * 0.62,
         config_section="text_config",
         limits=FamilyLimits(8192, 131072, 1024, 4096, 16, 0, "CTX"),
-        capabilities=FamilyCapabilities(False, False, False, False, image=True),
+        capabilities=FamilyCapabilities(False, False, False, False, image=True, constrained_output=True),
         has_gateway_adapter=True,
         # coli run stays unwired, as for Gemma 4: chat, serve and web reach it through the gateway
         has_cli_adapter=False,

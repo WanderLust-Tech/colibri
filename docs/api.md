@@ -280,7 +280,7 @@ The gateway holds a tool call back while the model writes it and parses it from 
 | Qwen3.6 and Qwen3-Coder (family `qwen36`) | yes, constrained: only tokens that keep the answer inside the grammar are chosen, so it is valid JSON ([json-mode.md](json-mode.md)) | yes, when the checkpoint ships a vision tower | no |
 | Qwen3.8-Flash-Next | no (HTTP 400) | yes | no |
 | Gemma 4 | yes, constrained: only tokens that keep the answer inside the grammar are chosen, so it is valid JSON ([json-mode.md](json-mode.md)) | yes, on every size | WAV in a chat message (`input_audio`), E2B and E4B only |
-| JoyCaption Beta One | no (HTTP 400) | yes, one picture per conversation, in the first user message | no |
+| JoyCaption Beta One | yes, constrained: only tokens that keep the answer inside the grammar are chosen, so it is valid JSON ([json-mode.md](json-mode.md)) | yes, up to 8 a conversation, each read at the start of the user message that holds it (the model was trained on one) | no |
 | OLMoE | no (HTTP 400) | no | no |
 
 "Pictures in" means the gateway can expand them for the family; whether the checkpoint being served loaded its vision tower is

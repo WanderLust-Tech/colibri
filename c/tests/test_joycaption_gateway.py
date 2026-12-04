@@ -39,7 +39,8 @@ class PictureEngine(ScriptedEngine):
     def __init__(self, *args, vision=True, tokens="729", **kw):
         super().__init__(*args, **kw)
         self.vision = vision
-        self.caps = {"vision": "1" if vision else "0", "img_tokens": tokens}
+        self.caps = {"vision": "1" if vision else "0", "img_tokens": tokens, "max_images": "8", "grammar": "1"}
+        self.grammar = True
         self.images = []
 
     def generate(self, *args, image=None, **kw):
@@ -95,14 +96,61 @@ class Gateway(unittest.TestCase):
         self.assertNotIn("reserved_special_token", prompt)
         self.assertEqual(self.engine.images, [None])
 
+    def test_several_pictures_in_one_message_are_sent_in_order_each_with_its_markers(self):
+        base = self.server(tokens="16")
+        red, blue = (200, 30, 30), (20, 40, 220)
+        self.chat(base, [{"type": "text", "text": "Which of the two is bluer?"},
+                         {"type": "image_url", "image_url": {"url": data_uri(40, 40, red)}},
+                         {"type": "image_url", "image_url": {"url": data_uri(40, 40, blue)}}])
+        prompt = self.engine.calls[0][0]
+        block = "<|reserved_special_token_70|>" + "<|reserved_special_token_69|>" * 16 + "<|reserved_special_token_71|>"
+        self.assertIn("<|end_header_id|>" + chr(10) * 2 + block + block + "Which of the two is bluer?<|eot_id|>", prompt)
+        images = self.engine.images[0]
+        self.assertEqual(len(images), 2)
+        colours = [set(rgb[i:i + 3] for i in range(0, len(rgb), 3)) for rgb, _, _ in images]
+        self.assertEqual(colours, [{bytes(red)}, {bytes(blue)}])
+
+    def test_pictures_in_different_turns_go_to_the_engine_in_the_order_of_the_turns(self):
+        base = self.server(tokens="16")
+        red, blue = (200, 30, 30), (20, 40, 220)
+        self.chat(base, None, messages=[
+            {"role": "user", "content": [{"type": "image_url", "image_url": {"url": data_uri(40, 40, red)}}, {"type": "text", "text": "Caption it."}]},
+            {"role": "assistant", "content": "A red square."},
+            {"role": "user", "content": [{"type": "text", "text": "And this?"}, {"type": "image_url", "image_url": {"url": data_uri(40, 40, blue)}}]}])
+        prompt = self.engine.calls[0][0]
+        self.assertEqual(prompt.count("<|reserved_special_token_70|>"), 2)
+        self.assertEqual(prompt.count("<|reserved_special_token_69|>"), 32)
+        self.assertLess(prompt.index("A red square."), prompt.rindex("<|reserved_special_token_70|>"))
+        colours = [set(rgb[i:i + 3] for i in range(0, len(rgb), 3)) for rgb, _, _ in self.engine.images[0]]
+        self.assertEqual(colours, [{bytes(red)}, {bytes(blue)}])
+
+    def test_a_json_schema_reaches_the_engine_as_a_grammar_with_pictures_and_without(self):
+        base = self.server(tokens="16")
+        schema = {"type": "json_schema", "json_schema": {"name": "c", "schema": {
+            "type": "object", "properties": {"caption": {"type": "string"}}, "required": ["caption"]}}}
+        self.chat(base, [{"type": "text", "text": "Caption it as JSON."}, {"type": "image_url", "image_url": {"url": data_uri(40, 40)}}],
+                  response_format=schema)
+        self.chat(base, "Say hi as JSON.", response_format={"type": "json_object"})
+        self.assertIn('"caption"', self.engine.calls[0][5])
+        self.assertTrue(self.engine.calls[1][5])
+        self.assertIsNotNone(self.engine.images[0])
+
+    def test_json_mode_is_refused_by_an_engine_that_does_not_constrain(self):
+        base = self.server(tokens="16")
+        self.engine.grammar = False
+        status, error = _error_body(self, lambda: self.chat(base, "hi", response_format={"type": "json_object"}))
+        self.assertEqual((status, error["code"]), (400, "unsupported_parameter"))
+
     def test_refusals(self):
         base = self.server()
         pic = {"type": "image_url", "image_url": {"url": data_uri(20, 20)}}
-        status, error = _error_body(self, lambda: self.chat(base, [pic, pic]))
-        self.assertEqual(status, 400)
+        status, error = _error_body(self, lambda: self.chat(base, [pic] * 9))
+        self.assertEqual((status, error["code"]), (400, "too_many_images"))
+        bad = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}      # past the limit, no picture is even decoded
+        status, error = _error_body(self, lambda: self.chat(base, [bad] * 9))
+        self.assertEqual((status, error["code"]), (400, "too_many_images"))
         status, error = _error_body(self, lambda: self.chat(
-            base, None, messages=[{"role": "user", "content": "a"}, {"role": "assistant", "content": "b"},
-                                  {"role": "user", "content": [pic]}]))
+            base, None, messages=[{"role": "assistant", "content": [pic]}, {"role": "user", "content": "a"}]))
         self.assertEqual((status, error["code"]), (400, "unsupported_content_order"))
         status, error = _error_body(self, lambda: self.chat(base, "hi", tools=[{"type": "function", "function": {
             "name": "f", "description": "d", "parameters": {"type": "object", "properties": {}}}}]))

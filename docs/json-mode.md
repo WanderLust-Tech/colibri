@@ -1,6 +1,6 @@
 # JSON mode: an answer that cannot be anything else
 
-`response_format` on Gemma 4, Qwen3.6 and Qwen3-Coder limits what the model may say. The engine takes the request's grammar,
+`response_format` on Gemma 4, Qwen3.6, Qwen3-Coder and JoyCaption limits what the model may say. The engine takes the request's grammar,
 and at every step only tokens that keep the answer inside it can be chosen, so what comes back is valid JSON, and has the
 shape of the schema when a schema was given. That is different from GLM-5.2, where the same field feeds
 [grammar-forced drafts](grammar-draft.md): a speed-up the model still verifies, which promises nothing about the output.
@@ -70,6 +70,7 @@ The engine never goes on without the constraint, so what it cannot honour is a 4
 |---|---|
 | Gemma 4 (26B-A4B, 31B, E4B, E2B) | constrained |
 | Qwen3.6, Qwen3-Coder (family `qwen36`) | constrained |
+| JoyCaption Beta One | constrained, with a picture or several |
 | GLM-5.2 | a speed-up only |
 | every other engine | HTTP 400 |
 

@@ -41,6 +41,7 @@
 #include "serve_codec.h"
 #include "serve_budget.h"
 #include "kv_image_key.h"
+#include "constrain.h"
 #ifdef COLI_VULKAN
 #include "backend_vulkan.h"
 static int g_vk_ready, g_vk_tried;
@@ -920,6 +921,67 @@ static int run_oracle(Model *m, const char *snap, const char *refdir){
         }
         free(tid); free(tl);
     }
+    /* 6. two pictures in two turns: each through the tower, each at its own run of placeholders, every position's logits, the
+     * chunking not mattering, and a few decode steps on the KV the prefill left. Skipped when the dump has none (an older one). */
+    {
+        int64_t npm = 0, nim = 0;
+        g_tap = NULL; g_tap_emb = g_tap_attn = g_tap_mlp = NULL;     /* stage 5's taps were sized for its prompt */
+        float *pvm = ref_tensor(&R, "pixel_values_multi", &npm), *idm = ref_tensor(&R, "input_ids_multi", &nim);
+        if (pvm && idm) {
+            const size_t one = (size_t)3 * W * W;
+            int nm = (int)nim; int *im = xmalloc(sizeof(int) * (size_t)nm);
+            for (int i = 0; i < nm; i++) im[i] = (int)idm[i];
+            ImgSpan spm[MAX_PICS]; int nspm = 0;
+            for (int i = 0; i < nm;) { if (im[i] != c->img_id) { i++; continue; } int j = i; while (j < nm && im[j] == c->img_id) j++; if (nspm < MAX_PICS) spm[nspm] = (ImgSpan){ i, j - i, NULL, NULL, 0 }; nspm++; i = j; }
+            if ((size_t)npm != (size_t)nspm * one || nspm < 2) { fprintf(stderr, "[oracle] multi: %d runs of placeholders and %lld pixel values\n", nspm, (long long)npm); rc = 1; }
+            else {
+                for (int k = 0; k < nspm; k++) {
+                    uint8_t *px = xmalloc((size_t)W * W * 3);
+                    for (int y = 0; y < W; y++) for (int x = 0; x < W; x++) for (int ch = 0; ch < 3; ch++) {
+                        float p = pvm[k * one + ((size_t)ch * W + y) * W + x];
+                        px[((size_t)y * W + x) * 3 + ch] = (uint8_t)(int)floorf((p * 0.5f + 0.5f) * 255.f + 0.5f);
+                    }
+                    spm[k].feat = vision_encode(m, px, NULL); free(px);
+                }
+                Seq sm; seq_init(m, &sm);
+                float *am = fmalloc((size_t)nm * V);
+                forward(m, &sm, im, nm, 0, spm, nspm, am);
+                int64_t nl = 0; float *wl = ref_tensor(&R, "logits_multi", &nl);
+                double lim = oracle_limit(2e-5, 2e-5, 0.1);
+                if (!wl || nl != (int64_t)nm * V) { fprintf(stderr, "[oracle] bad logits_multi in the dump\n"); rc = 1; }
+                else {
+                    double r = cmp("logits (two pictures)", am, wl, (size_t)nl);
+                    if (!(r < lim)) { fprintf(stderr, "[oracle] two-picture logits: rel %.3e is over %.1e\n", r, lim); rc = 1; }
+                    Seq s2; seq_init(m, &s2);
+                    int done = 0; float *lo = NULL; int step = 37;       /* chunks that split both pictures */
+                    while (done < nm) { int k = nm - done < step ? nm - done : step; free(lo); lo = forward(m, &s2, im + done, k, done, spm, nspm, NULL); done += k; }
+                    double r2 = cmp("logits (two pictures, chunked)", lo, wl + (size_t)(nm - 1) * V, (size_t)V);
+                    if (!(r2 < lim)) { fprintf(stderr, "[oracle] chunked two-picture logits: rel %.3e is over %.1e\n", r2, lim); rc = 1; }
+                    free(lo);
+                    int64_t ng = 0, ngl = 0; float *gen = ref_tensor(&R, "gen_ids_multi", &ng), *lg = ref_tensor(&R, "logits_gen_multi", &ngl);
+                    if (gen && lg && ngl == ng * V) {
+                        double worst = 0, dl = oracle_limit(3e-5, 3e-5, 0.1); int agree = 1;
+                        for (int g = 0; g < ng; g++) {
+                            float *own = NULL, *lg_ = am + (size_t)(nm - 1) * V;
+                            if (g > 0) { int tok = (int)gen[g - 1]; own = forward(m, &sm, &tok, 1, nm + g - 1, spm, nspm, NULL); lg_ = own; }
+                            double r3 = cmp("decode step (two pictures)", lg_, lg + (size_t)g * V, (size_t)V);
+                            if (r3 > worst) worst = r3;
+                            int best = -1; for (int i = 0; i < V; i++) if (!is_stop(c, i) && (best < 0 || lg_[i] > lg_[best])) best = i;
+                            if (best != (int)gen[g]) agree = 0;
+                            free(own);
+                        }
+                        fprintf(stderr, "[oracle] %-26s %d steps, worst rel %.3e, greedy tokens %s\n", "decode (two pictures)", (int)ng, worst, agree ? "identical to the reference" : "DIFFERENT");
+                        if (!(worst < dl) || !agree) rc = 1;
+                    } else { fprintf(stderr, "[oracle] bad gen_ids_multi/logits_gen_multi in the dump\n"); rc = 1; }
+                    free(gen); free(lg);
+                }
+                free(wl); free(am);
+                for (int k = 0; k < nspm; k++) free(spm[k].feat);
+            }
+            free(im);
+        }
+        free(pvm); free(idm);
+    }
     fprintf(stderr, "[oracle] %s\n", rc ? "FAILED" : "all stages agree with the reference");
     return rc;
 }
@@ -937,6 +999,7 @@ typedef struct {
     int reuse;
     int *keys;                          /* what the cache records per prompt row: the ids, a picture's rows keyed by the picture */
     ImgSpan *sp; int nsp;               /* the prompt's pictures */
+    Cn *cn;                             /* the request's grammar (response_format), NULL when it has none: constrain.h */
 } Req;
 
 /* Pictures that arrived (IMAGE frames) for the SUBMIT that follows; the gateway writes them together. */
@@ -947,8 +1010,27 @@ static void pending_clear(void){ for (int i = 0; i < g_npend; i++) free(g_pend[i
 static const ColiServeWireProfile jc_wire = {
     .max_header_bytes = 511, .max_payload_bytes = 1u << 25, .max_tokens = 1 << 20,
     .require_exact_lf = 1, .require_finite_sampling = 0,
-    .max_extension_bytes = 0, .allow_extension_bytes = 0,
+    .max_extension_bytes = 1u << 20, .allow_extension_bytes = 1,   /* the optional 7th SUBMIT field: a grammar's bytes, after the prompt */
 };
+
+/* What each token adds to the answer, for constrain.h: built from the tokenizer the first time a request brings a grammar. */
+static CnVocab *jc_cn_vocab(const Cfg *c, Tok *T){
+    CnVocab *v = cn_vocab_new(c->V);
+    if (!v) return NULL;
+    static char piece[512];
+    for (int t = 0; t < c->V; t++) {
+        if (is_stop(c, t)) { cn_vocab_set(v, t, NULL, 0, CN_END); continue; }
+        if (t >= T->n_ids || !T->id2str[t] || T->id_special[t]) continue;           /* stays CN_SPECIAL: never chosen */
+        int n = tok_decode(T, &t, 1, piece, (int)sizeof piece);
+        if (n > 0 && n < (int)sizeof piece) cn_vocab_set(v, t, (const unsigned char *)piece, n, CN_TEXT);
+    }
+    return v;
+}
+typedef struct { int V, top_k; float temp, top_p; } JcSampler;
+static int jc_sample_cb(const float *lo, void *ctx){
+    const JcSampler *s = (const JcSampler *)ctx;
+    return pick_token(lo, s->V, s->temp, s->top_p, s->top_k);
+}
 
 static void serve_hwinfo(void){
     double rt = 0, ra = 0; compat_meminfo_gb(&rt, &ra);
@@ -964,6 +1046,7 @@ static void req_release(Req *r){
     free(r->keys); r->keys = NULL;
     for (int i = 0; i < r->nsp; i++) { free(r->sp[i].pix); free(r->sp[i].feat); }
     free(r->sp); r->sp = NULL; r->nsp = 0;
+    cn_free(r->cn); r->cn = NULL;
 }
 static void req_finish(Req *r){
     double dt = now_s() - r->t0;
@@ -971,6 +1054,11 @@ static void req_finish(Req *r){
                            .cache_hit_percent = 100.0, .rss_gb = rss_gb(), .prompt_tokens = r->np,
                            .length_limited = r->cancel ? 0 : r->limited };
     coli_serve_write_done_i32_suffix(stdout, r->id, &done, &r->reuse, 1);   /* last field: prompt tokens not read again */
+    req_release(r);
+}
+
+static void req_fail(Req *r, const char *msg){      /* an error in mid-answer: the request ends with it, not with a DONE */
+    coli_serve_write_error(stdout, r->id, msg);
     req_release(r);
 }
 
@@ -1065,12 +1153,13 @@ static void serve_loop(Model *m, Tok *T, int ctx_cap, int n_slots){
     Req *rq = calloc((size_t)n_slots, sizeof(Req));
     for (int i = 0; i < n_slots; i++) seq_init(m, &seq[i]);
     coli_serve_stdio_init();
-    {   char caps[160]; snprintf(caps, sizeof caps, "vision=1 img_tokens=%d ctx=%d", c->n_img, ctx_cap);
+    {   char caps[160]; snprintf(caps, sizeof caps, "vision=1 img_tokens=%d max_images=%d grammar=1 ctx=%d", c->n_img, MAX_PICS, ctx_cap);
         coli_serve_write_ready_caps(stdout, rss_gb(), caps); }
     serve_hwinfo();
     fprintf(stderr, "[joycaption] serving %d conversation%s, context %d\n", n_slots, n_slots == 1 ? "" : "s", ctx_cap);
     int input_eof = 0, rr = 0;
     float top_k_env = getenv("JC_TOP_K") ? (float)atoi(getenv("JC_TOP_K")) : 0;
+    CnVocab *cn_vocab_g = NULL;                                  /* made when the first grammar arrives */
     for (;;) {
         int active = 0; for (int i = 0; i < n_slots; i++) active += rq[i].active;
         if (!input_eof && (!active || coli_stdin_readable())) {
@@ -1106,7 +1195,21 @@ static void serve_loop(Model *m, Tok *T, int ctx_cap, int n_slots){
                         snprintf(r->id, sizeof r->id, "%s", cmd.id);
                         r->max_tok = cmd.max_tokens; r->temp = cmd.temperature; r->top_p = cmd.top_p;
                         char *payload = (char *)coli_serve_command_take_payload(&cmd);
-                        if (req_start(m, T, r, &seq[cmd.slot], payload, (int)cmd.payload_bytes, ctx_cap)) coli_serve_write_accept(stdout, r->id, r->np);
+                        int ok = 1;
+                        if (cmd.extension_bytes) {                       /* a grammar: compile it before anything else is touched */
+                            char *gtext = xmalloc((size_t)cmd.extension_bytes + 1), gerr[200];
+                            memcpy(gtext, payload + cmd.payload_bytes + 1, (size_t)cmd.extension_bytes);
+                            gtext[cmd.extension_bytes] = 0;
+                            if (!cn_vocab_g && !(cn_vocab_g = jc_cn_vocab(c, T))) { coli_serve_write_error(stdout, r->id, "out of memory"); ok = 0; }
+                            else if (!(r->cn = cn_new(gtext, gerr, sizeof gerr))) {
+                                char msg[260]; snprintf(msg, sizeof msg, "BAD_GRAMMAR %s", gerr);
+                                coli_serve_write_error(stdout, r->id, msg); ok = 0;
+                            }
+                            free(gtext);
+                            if (!ok) pending_clear();
+                        }
+                        if (ok && req_start(m, T, r, &seq[cmd.slot], payload, (int)cmd.payload_bytes, ctx_cap)) coli_serve_write_accept(stdout, r->id, r->np);
+                        else cn_free(r->cn), r->cn = NULL;               /* r is inactive here: a request that ended before it began */
                         free(payload);
                     }
                 } else {
@@ -1135,7 +1238,16 @@ static void serve_loop(Model *m, Tok *T, int ctx_cap, int n_slots){
             continue;
         }
         /* decode one token */
-        int t = pick_token(r->lo, V, r->temp, r->top_p, (int)top_k_env);
+        int t;
+        if (r->cn) {                                         /* a grammar: only tokens that keep the answer inside it */
+            JcSampler sm = { V, (int)top_k_env, r->temp, r->top_p };
+            t = cn_pick(r->cn, cn_vocab_g, r->lo, jc_sample_cb, &sm);
+            if (t < 0) {
+                req_fail(r, t == -1 ? "GRAMMAR_STUCK no token of this vocabulary can continue the grammar"
+                                    : "GRAMMAR_LOST the grammar is too ambiguous to follow");
+                continue;
+            }
+        } else t = pick_token(r->lo, V, r->temp, r->top_p, (int)top_k_env);
         if (is_stop(c, t)) { r->limited = 0; req_finish(r); continue; }
         char piece[512]; int np_ = tok_decode(T, &t, 1, piece, (int)sizeof piece);
         coli_serve_write_data(stdout, r->id, piece, (size_t)np_);
@@ -1146,6 +1258,7 @@ static void serve_loop(Model *m, Tok *T, int ctx_cap, int n_slots){
         r->lo = forward(m, q, &t, 1, pos, r->sp, r->nsp, NULL);
         q->kvp.fed[pos] = t; q->kvp.len = pos + 1;
     }
+    cn_vocab_free(cn_vocab_g);
     free(seq); free(rq);
 }
 

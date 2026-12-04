@@ -3160,6 +3160,11 @@ def expand_joycaption_images(messages, model_dir, token_limit=None):
     (`_soft_tokens`, the placeholders a picture makes: the engine's own count, `token_limit`, when it said it) and not the
     pixels, and the list of (RGB bytes, grid_h, grid_w), which the engine takes as an IMAGE frame."""
     pictures, rewritten = [], []
+    asked = sum(1 for m in messages if isinstance(m, dict) and isinstance(m.get("content"), list)
+                for part in m["content"] if isinstance(part, dict) and part.get("type") in ("image_url", "input_image"))
+    if asked > llava_chat.MAX_PICTURES:        # before any of them is decoded
+        raise APIError(400, f"this model reads at most {llava_chat.MAX_PICTURES} pictures in a conversation ({asked} were sent).",
+                       "messages", "too_many_images")
     for message in messages:
         content = message.get("content") if isinstance(message, dict) else None
         if not isinstance(content, list):
@@ -9722,12 +9727,14 @@ class APIHandler(BaseHTTPRequestHandler):
             messages, images = expand_qwen38_images(messages, model_dir,
                                                     int(ceiling) if ceiling else None)
         elif ARCH == "joycaption":
-            # One picture, in the first user message; the engine says how many placeholders it makes (CAPS img_tokens).
+            # Pictures in user messages, each read where its message begins (up to the engine's own limit, CAPS max_images);
+            # the engine says how many placeholders a picture makes (CAPS img_tokens), and takes one IMAGE frame each, in order.
             try:
                 limit = int(getattr(self.server.engine, "caps", {}).get("img_tokens") or 0) or None
             except (TypeError, ValueError):
                 limit = None
             messages, images = expand_joycaption_images(messages, model_dir, limit)
+            return messages, (images[0] if len(images) == 1 else images or None)
         elif ARCH == "gemma4":
             # Any number of pictures (up to the engine's own limit), each sent as an IMAGE frame in order.
             try:
