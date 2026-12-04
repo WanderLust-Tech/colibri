@@ -82,9 +82,11 @@ The CPU profile of a 768x768 step: 74% in the matrix products (about 1.6 TFLOPS 
 With `COLI_VULKAN=1` and a build that has Vulkan (`make VK=1 zimage`), the transformer's matrices go to the device,
 and when the device's free memory holds all 30 blocks (6 GB of weights and a step's buffers) the blocks run as one
 chain (`zimage_chain.h`): the sequence goes up once, every block (norms, projections, rotary, attention, gated
-residuals) runs on the device, and the image rows come back. The two refiner blocks on each side and the final layer
-stay on the CPU. `COLI_VK_CHAIN=0` keeps the blocks off the chain; a device that is lost mid-run hands the step back
-to the CPU.
+residuals) runs on the device, and the image rows come back. The two noise-refiner blocks run on the chain too, first, over the image
+rows alone (the same block as a main one, with its own modulation; `COLI_VK_ZI_REFINER=cpu` keeps them on the CPU): they were 1.2 s of a
+2.05 s step at 1024x1024 on an RTX 5090, f32 attention over 4096 rows and the norms on the CPU, and a step is now 0.89 s (the 8 steps
+18.1 s to 8.0 s). The context refiner (cached per prompt), the embedding and the final layer stay on the CPU. `COLI_VK_CHAIN=0` keeps
+the blocks off the chain; a device that is lost mid-run hands the step back to the CPU.
 
 The VAE decoder runs on the device too when the chain does (`zimage_vae_vk.h`: FLUX.2's device decoder, `flux2_vae_vk.h`, for this
 16-channel Flux VAE: each 3x3 convolution is `chain_vae.comp`'s taps of a band of rows (the nearest 2x upsample folded into the read) and
@@ -95,7 +97,9 @@ decoder's (at most 1 of 255); `ZIMAGE_VAE_CPU=1` keeps it on the CPU, and a deco
 The attention is flash attention on the matrix units where the device has them (`chain_attn_fa.comp`, f16 operands; a discrete GPU
 only: an integrated one keeps the f32 kernel unless `COLI_VK_ATTN_FA=1`); `COLI_VK_ZI_ATTN=f32` keeps the f32 kernel. On an RTX 5090 at
 1024x1024 (4160 rows, 30 heads of 128) a step went from 2.65 s to 2.0 s, the 8 denoising steps from 22.9 s to 17.8 s, and the picture is
-59 dB from the f32 one (at most 42 of 255 on 0.15% of the pixels). The rest of a step is the matrix products. A build of the tree between
+59 dB from the f32 one on the prompt it was measured with (at most 42 of 255 on 0.15% of the pixels); that figure is scene-dependent: a hummingbird at a red
+flower (seed 7) is 33 dB from its f32 render with the same composition and the same quality, only fine details (a stamen, a petal's texture) moved, which is what
+an 8-step distilled model does with any change of rounding. The rest of a step is the matrix products. A build of the tree between
 2026-11-27 (a0f043c2, the Windows slice default of 2^30) and this one took 4.9 s a step, the attention being cut into 64-row slices
 (`vkc_attn_full_slice` now lets a discrete GPU take a step's attention whole).
 

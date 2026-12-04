@@ -811,24 +811,30 @@ static void dit_forward(Dit *d, const Caption *cap, const ZGrid *g, const float 
     free(tok);
     for (int t = g->N; t < Nx; t++) memcpy(u + (size_t)t * D, d->x_pad, (size_t)D * 4);
     DitScratch w; scratch_alloc(&w, d, T);
-    for (int l = 0; l < d->nref; l++) {
-        zblock_mod(&d->NR[l], adaln, mod);
-        zblock(d, &d->NR[l], u, Nx, mod, g->cs, g->sn, &w);
-    }
-    if (tap && tap->after_noise_refiner) memcpy(tap->after_noise_refiner, u, (size_t)Nx * D * 4);
-    if (tap && tap->after_context_refiner) memcpy(tap->after_context_refiner, cap->x, (size_t)Nc * D * 4);
 
-    /* the unified sequence and the main layers */
+    /* the unified sequence: the caption rows go behind the image rows now (the refiner reads only the first Nx rows) */
     memcpy(u + (size_t)Nx * D, cap->x, (size_t)Nc * D * 4);
     float *cs = fmalloc((size_t)T * d->hd / 2), *sn = fmalloc((size_t)T * d->hd / 2);
     memcpy(cs, g->cs, (size_t)Nx * d->hd / 2 * 4); memcpy(sn, g->sn, (size_t)Nx * d->hd / 2 * 4);
     memcpy(cs + (size_t)Nx * d->hd / 2, cap->cs, (size_t)Nc * d->hd / 2 * 4);
     memcpy(sn + (size_t)Nx * d->hd / 2, cap->sn, (size_t)Nc * d->hd / 2 * 4);
-    /* the 30 blocks: on the device as one chain when it takes them (not while an oracle wants the taps between blocks) */
+    /* the noise refiner and the 30 blocks: on the device as one chain when it takes them (not while an oracle wants the taps between
+     * blocks); when it takes only the 30, the refiner runs here first */
     int dev = 0;
 #ifdef COLI_VULKAN
-    if (!tap) dev = zic_layers(d, u, T, Nx, cs, sn, adaln);
+    if (!tap) dev = zic_layers(d, u, T, Nx, cs, sn, adaln, 1);
 #endif
+    if (!dev) {
+        for (int l = 0; l < d->nref; l++) {
+            zblock_mod(&d->NR[l], adaln, mod);
+            zblock(d, &d->NR[l], u, Nx, mod, g->cs, g->sn, &w);
+        }
+        if (tap && tap->after_noise_refiner) memcpy(tap->after_noise_refiner, u, (size_t)Nx * D * 4);
+        if (tap && tap->after_context_refiner) memcpy(tap->after_context_refiner, cap->x, (size_t)Nc * D * 4);
+#ifdef COLI_VULKAN
+        if (!tap) dev = zic_layers(d, u, T, Nx, cs, sn, adaln, 0);
+#endif
+    }
     for (int l = 0; !dev && l < d->layers; l++) {
         zblock_mod(&d->B[l], adaln, mod);
         zblock(d, &d->B[l], u, T, mod, cs, sn, &w);

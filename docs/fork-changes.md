@@ -50,6 +50,7 @@ the clone that serves port 8000):
 | `context_length` on the model card | `26af52c9` | yes | yes | yes (2026-11-10): `gemma4.exe` and `qwen36.exe` relinked, router restarted |
 | Z-Image-Turbo (text to picture) | `feat/zimage` | yes (`6a506de9`) | yes | yes (2026-11-18), 2.21 |
 | FLUX.2 klein 9B and 4B (text to picture and editing with reference pictures) | local main (2026-12-03) | yes (`0174bb79`) | yes | yes (2026-12-03: text to picture, then editing); both models uninstalled the same day (the user found the pictures mundane), the code stays, 2.45 |
+| Z-Image's noise refiner on the chain (`zimage_chain.h`, steps 2.03 s to 0.89 s) | local `main` (2026-12-04) | no | no | no, 2.51 |
 | Z-Image's VAE decoder on the device (`zimage_vae_vk.h`) | local `main` (2026-12-03) | no | no | no, 2.49 |
 | Flash attention for Z-Image, Qwen-Image and FLUX.2 (`chain_attn_fa.comp`), and whole attention slices on a discrete GPU | `main` (2026-12-03) | yes (`32003785`) | yes | yes (2026-12-03): `vk_chain.o`, `zimage.exe`, `qwenimage.exe`, `flux2.exe` rebuilt (backups `.prev-flash`), router restarted, 2.48 |
 | JoyCaption Beta One (a picture in, a caption out; `joycaption.c`, family `joycaption`), its decode chain, the tower on the card and the dashboard's caption modes | `main` (2026-12-04) | yes (`1f2555cd`) | yes | yes (2026-12-04, the faster decode 2026-12-03): `joycaption.exe` is the `VK=1` build (backups `.prev-chain`, `.prev-tower`, `.prev-attn`), `web/dist` rebuilt, router restarted; the model folder is in `colibri-models`, 2.46 (the second one: see 2.46 JoyCaption) |
@@ -909,6 +910,20 @@ Responses API to chat completions, which is all Codex speaks; the fork's `coli l
 - **Held**: the tiny oracle's VAE stage on the card agrees with diffusers to 7e-7 (the CPU: 8e-7), the 12 serve tests pass with and without a card, 11 mutations of the device
   decoder caught (the shift, a mid resnet, the mid attention, a shortcut, the SiLU of the last norm, a bias, an up block's resnets, the upsample, the groups, the shortcut's bias,
   the channel order).
+
+### 2.51 Z-Image's noise refiner on the chain (`main`, 2026-12-04)
+
+- **Found by measuring**: a warm 1024x1024 Z-Image render was 1 s of text encoder (not worth a port), 16.3 s of steps and 2.2 s of decode; and only 0.84 s of each 2.05 s step was the device
+  working. The two noise-refiner blocks (a main block's structure and modulation over the image rows) ran on the CPU: f32 attention over 4096 rows, the norms, RoPE.
+- **`zimage_chain.h`**: the block loop is `zic_block(d, bi, Tb)`, a function of the row count; the refiner's blocks run first with `Tb = Nx` (the buffers' `[3][Tb][D]` layout follows),
+  then the 30 main blocks with `Tb = T`; the sequence goes up once, so the caption rows ride along untouched. The parameters and modulation buffers hold 32 blocks. A matrix the
+  device refuses leaves only the refiner on the CPU (`zic_layers` with `with_nr` declines without running anything, the CPU does the refiner and asks again for the 30);
+  `COLI_VK_ZI_REFINER=cpu` does the same by choice. `dit_forward` builds the unified sequence before the refiner now (the refiner reads only the first `Nx` rows).
+- **Measured** (RTX 5090, 1024x1024, 8 steps): a step 2.03 s to 0.89 s, the denoising 18.1 s to 8.0 s. The tiny oracle on the card agrees with diffusers (one prediction 1.5e-4 relative
+  against 8.6e-5 with the refiner on the CPU, f16 attention in both), 12 serve tests pass with and without a card, the CPU-only build passes its oracle, 11 of 11 mutations
+  (no refiner, every row, wrong modulation, wrong order, wrong norms or matrices, attention over every row, no rotation, the CPU refining twice, the fallback not asking again) caught.
+  The hummingbird render is 31.6 dB from the CPU-refiner one: the same scene and quality, details moved, as flash attention alone moves them (33 dB on that seed); this corrects 2.48's
+  59 dB, which was one prompt.
 
 ### 2.50 The diffusion chains ignore the chat slice budget (`main`, 2026-12-03)
 

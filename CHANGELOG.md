@@ -5,6 +5,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Z-Image's noise refiner on the card
+
+The two noise-refiner blocks, which ran on the CPU every step, run first on the device chain: a 1024x1024 step went from 2.03 s to 0.89 s on an RTX 5090 and the 8 denoising steps from 18.1 s to 8.0 s.
+`COLI_VK_ZI_REFINER=cpu` keeps them on the CPU. [docs/zimage.md](docs/zimage.md), [docs/fork-changes.md](docs/fork-changes.md) 2.51
+
 ### Z-Image's VAE on the card
 
 The VAE decoder runs on the Vulkan device (FLUX.2's device decoder, for Z-Image's 16-channel VAE): a 1024x1024 picture's decode went from 10.9 s on the CPU to 2.4 s, the picture 96 dB from the CPU decoder's.
