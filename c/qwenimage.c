@@ -638,6 +638,7 @@ static float *te_encode_edit(Te *te, const QiVit *vit, const char *prompt, const
         total += ntok[i];
     }
     /* the pictures through the tower, their tokens back to back */
+    double t_vit = now_s();
     float *vis = fmalloc((size_t)total * H), *ds = fmalloc((size_t)(vit->nds ? vit->nds : 1) * total * H);
     for (int i = 0, off = 0; i < nimg; i++) {
         int gh = pic[i].h / vit->patch, gw = pic[i].w / vit->patch, n = gh * gw;
@@ -650,6 +651,7 @@ static float *te_encode_edit(Te *te, const QiVit *vit, const char *prompt, const
         off += ntok[i];
         free(pt); free(dsi);
     }
+    t_vit = now_s() - t_vit;
     int T, drop;
     int *ids = te_encode_edit_ids(te, prompt, nimg, ntok, &T, &drop);
     int *pos3 = xmalloc(sizeof(int) * 3 * (size_t)T);
@@ -657,7 +659,9 @@ static float *te_encode_edit(Te *te, const QiVit *vit, const char *prompt, const
     if (te_positions(te, ids, T, nimg, (const int (*)[2])grid, pos3, msg, msgn) == 0) {
         uint8_t *vmask = xmalloc((size_t)T);
         for (int t = 0; t < T; t++) vmask[t] = ids[t] == te->image_pad;
+        double t_te = now_s();
         float *hid = te_forward_mm(te, ids, T, pos3, vmask, vis, vit->nds, ds);
+        fprintf(stderr, "[qwenimage] edit encode: vision tower %.2f s (%d tokens), text encoder %.2f s (%d tokens)\n", t_vit, total, now_s() - t_te, T);
         int Lv = T - drop;
         emb = fmalloc((size_t)Lv * H);
         memcpy(emb, hid + (size_t)drop * H, (size_t)Lv * H * 4);
@@ -1470,6 +1474,7 @@ static int engine_edit_prefix(Engine *e, const char *prompt, const EditPic *src,
         if (Lv - slots > QI_MAX_PROMPT_TOKENS) { snprintf(msg, msgn, "prompt too long: %d tokens, the limit is %d", Lv - slots, QI_MAX_PROMPT_TOKENS); goto out; }
     }
     /* the pictures through the VAE encoder: their latents are the DiT's reference tokens */
+    double t_ve = now_s();
     if (!e->vae_enc) {
         char dir[2100]; snprintf(dir, sizeof dir, "%s/vae", e->model);
         e->vae_enc = qive_load(dir);
@@ -1485,8 +1490,11 @@ static int engine_edit_prefix(Engine *e, const char *prompt, const EditPic *src,
             snprintf(msg, msgn, "VAE encode failed for picture %d", i + 1); goto out; }
         off += sh[i][0] * sh[i][1];
     }
+    double t_dp = now_s();
+    fprintf(stderr, "[qwenimage] edit encode: VAE encoder %.2f s\n", t_dp - t_ve);
     dit_load(&e->dit, e->model);
     if (dit_prefix_edit(&e->dit, emb, Lv, mask, nsrc, (const int (*)[2])sh, ref, &e->prefix, NULL, NULL, msg, msgn) != 0) goto out;
+    fprintf(stderr, "[qwenimage] edit encode: reference prefix through the DiT %.2f s (%d rows)\n", now_s() - t_dp, rows);
     rc = 0;
 out:
     for (int i = 0; i < nsrc; i++) free(buf[i]);
