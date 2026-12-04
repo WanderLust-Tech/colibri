@@ -1009,8 +1009,10 @@ reading ran at 87 tok/s. The Qwen engine had put its experts into the same frame
 - **The decode chain** (`joycaption_chain.h`, after the planner's `acestep_lm_vk.h`): the layers on the card, a step of any number of rows, the host's KV cache kept
   canonical and a device mirror per conversation. Held to transformers on the card (6e-7), 15 mutations of it caught, serve tests on the card. The real model:
   a picture and a 787-token prompt in 2.4 s (5.6 before) and 79 tokens a second (21 before); the caption is the same words. 2.6 tokens a second on the CPU.
+- **Caption modes in the dashboard** (`web/src/lib/caption.ts`, `components/CaptionModes.tsx`): a row above the message box for JoyCaption and its presets that writes the
+  trained prompt for a mode and a length; 6 tests of the prompts, the whole web suite 422 passing, seen in both themes against the live router.
 - Open: the tower on the card, the chain's last factor of two (12.6 ms a token against a floor of 5), JSON mode
-  and tools, several pictures, caption modes in the dashboard.
+  and tools, several pictures.
 
 ### 2.45 FLUX.2 klein (local main, 2026-12-03; not pushed, not deployed)
 

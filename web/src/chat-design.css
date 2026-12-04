@@ -253,3 +253,6 @@ button.image-chip:hover,.music-lyrics-chip.on{color:var(--foreground);border-col
   .image-actions>.image-action:not(.primary)>span{display:none}
   .image-actions>.image-action:not(.primary){padding:6px 9px}
 }
+.caption-modes{display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:10px 13px 0}
+.caption-words{width:4ch;text-align:right;-moz-appearance:textfield}.caption-words::-webkit-outer-spin-button,.caption-words::-webkit-inner-spin-button{-webkit-appearance:none;margin:0}
+@media(max-width:760px){.caption-modes{padding:8px 10px 0}.caption-modes .image-chip select,.caption-modes .image-chip input{font-size:16px}}

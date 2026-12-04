@@ -63,6 +63,8 @@ import ModelSwitcher from "@/components/ModelSwitcher"
 import PresetsPanel from "@/components/PresetsPanel"
 import VoicesPanel from "@/components/VoicesPanel"
 import VoiceControls from "@/components/VoiceControls"
+import CaptionModes from "@/components/CaptionModes"
+import { captionPrompt, clampWords, DEFAULT_WORDS, isCaptionModel, type CaptionLength, type CaptionMode } from "@/lib/caption"
 import { ToolTurn } from "@/components/ToolParts"
 import { ToolsAccess } from "@/components/ToolsAccess"
 import { useVoice } from "@/lib/useVoice"
@@ -184,6 +186,17 @@ export default function App() {
   const capacity = health?.scheduler?.capacity || kvSlots
   const failures = health?.scheduler ? health.scheduler.rejected + health.scheduler.timed_out + health.scheduler.cancelled : 0
   const imageMode = imageModels.includes(model)
+  /* JoyCaption (or a preset of it) gets a row of caption modes above the message box: they write the prompt it was trained on. */
+  const captionOn = !imageMode && !musicModels[model] && isCaptionModel(model, { preset: presetInfos[model] })
+  const [captionMode, setCaptionMode] = useState<CaptionMode | null>(null)
+  const [captionLength, setCaptionLength] = useState<CaptionLength>("any")
+  const [captionWords, setCaptionWords] = useState(DEFAULT_WORDS)
+  const writeCaption = (mode: CaptionMode, length: CaptionLength, words: number) => {
+    setCaptionMode(mode); setCaptionLength(length); setCaptionWords(words)
+    setDraft(captionPrompt(mode, length, words))
+    draftRef.current?.focus()
+    requestAnimationFrame(() => { if (draftRef.current) draftRef.current.scrollTop = 0 })   /* a long prompt shows from its start */
+  }
   /* Tools are for conversations with a chat model: a picture, song, embedding or decision model has none to offer them to. */
   const chatInfo = modelInfos.find((info) => info.id === model)
   const toolsAvailable = hasTools(toolsListing) && !imageMode && !musicModels[model] && (!chatInfo || isChatModel(chatInfo))
@@ -914,6 +927,10 @@ export default function App() {
             {music.mode && music.task === "edit" && <MusicEditBox caption={music.editCaption} lyrics={music.editLyrics} max={music.limits.maxLyricBytes}
               onCaption={music.setEditCaption} onLyrics={music.setEditLyrics} />}
             {music.mode && music.lyricsOpen && <MusicLyrics value={music.lyrics} max={music.limits.maxLyricBytes} onChange={music.setLyrics} />}
+            {captionOn && !music.mode && <CaptionModes mode={captionMode} length={captionLength} words={captionWords}
+              onMode={mode => writeCaption(mode, captionLength, captionWords)}
+              onLength={length => captionMode ? writeCaption(captionMode, length, captionWords) : setCaptionLength(length)}
+              onWords={words => captionMode ? writeCaption(captionMode, captionLength, clampWords(words)) : setCaptionWords(clampWords(words))} />}
             <Textarea ref={draftRef} id="draft" aria-label={music.mode ? t("music.placeholder") : imageMode ? t(attached.length ? "image.placeholderEdit" : "image.placeholder") : t("chat.placeholder")} value={draft} onChange={e => setDraft(e.target.value)} placeholder={music.mode ? t("music.placeholder") : imageMode ? t(attached.length ? "image.placeholderEdit" : "image.placeholder") : t("chat.placeholder")} onPaste={event => { if (music.mode || (imageMode && !canEdit)) return; const files = Array.from(event.clipboardData.files || []); if (files.length) { event.preventDefault(); void (imageMode ? attachPictures : attach)(files) } }} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); submit() } }} />
             <div className="composer-foot">
               {music.mode ? <MusicControls limits={music.stepLimits} task={music.task} onTask={music.setTask}

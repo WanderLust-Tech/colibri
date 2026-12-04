@@ -5,6 +5,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### A caption mode picker in the dashboard (JoyCaption)
+
+Above the message box of a JoyCaption chat (or a preset of it) a row offers the modes the model was trained on, descriptive in a formal or casual tone, straightforward, a Stable Diffusion
+or MidJourney prompt, Danbooru tags, each at any length, a named length or a word count. Choosing one writes its prompt into the box; nothing else about the request changes. Six
+languages. [docs/joycaption.md](docs/joycaption.md)
+
 ### JoyCaption Beta One: a picture in, a caption out (`c/joycaption`)
 
 A captioning model, from fancyfeast's Hugging Face checkpoint as it is: a SigLIP tower, a projector and Llama 3.1 8B quantized to int8 while loading, served as an ordinary

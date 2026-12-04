@@ -24,7 +24,10 @@ coli model install joycaption-beta-one        # 17 GB from Hugging Face, no conv
 coli router --model ~/colibri-models          # or coli serve / coli chat on the folder
 ```
 
-In the dashboard pick `joycaption-beta-one-colibri`, attach a picture and write what you want. Through the API it is an
+In the dashboard pick `joycaption-beta-one-colibri`, attach a picture and write what you want, or choose a **caption mode** from the row above the message box:
+descriptive (formal or casual), straightforward, Stable Diffusion prompt, MidJourney prompt or Danbooru tags, and a length (any, a named one, or a word count). The picker
+writes the prompt the model was trained on into the message box (below) and changes nothing else; you can edit it before sending. It appears for JoyCaption and for
+presets of it, and for no other model. Through the API it is an
 ordinary chat request with an `image_url` part:
 
 ```
