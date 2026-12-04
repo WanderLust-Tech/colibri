@@ -496,24 +496,16 @@ static void te_rope(float *x, int T, int nh, int hd, int ld, float theta, const 
  * vis[nvis][hidden] (the vision tower's merged tokens, in order) instead of the table's; pos3[T][3] are the
  * M-RoPE positions (te_positions); and after each of the first nds layers the matching deepstack feature
  * ds[l][nvis][hidden] is ADDED to the same rows. NULL for all of them is the text-only encoder. */
-static float *te_forward_mm(Te *te, const int *ids, int T, const int *pos3, const uint8_t *vmask,
-                            const float *vis, int nds, const float *ds){
-    int H = te->hidden, qd = te->heads * te->hd, kd = te->kv * te->hd, I = te->inter;
-    float *x = fmalloc((size_t)T * H), *h = fmalloc((size_t)T * H);
+#ifdef COLI_VULKAN
+static float *qte_run(Te *te, const float *x, int T, const int *pos3, const uint8_t *vmask, int nds, const float *ds);   /* qwenimage_chain.h */
+#endif
+/* the layers on the CPU: x[T][hidden] (the embedding rows, consumed) -> the last layer's output */
+static float *te_layers_cpu(Te *te, float *x, int T, const int *pos3, const uint8_t *vmask, int nds, const float *ds){
+    int H = te->hidden, qd = te->heads * te->hd, kd = te->kv * te->hd, I = te->inter, nvis = 0;
+    float *h = fmalloc((size_t)T * H);
     float *q = fmalloc((size_t)T * qd), *k = fmalloc((size_t)T * kd), *v = fmalloc((size_t)T * kd);
     float *a = fmalloc((size_t)T * qd), *g = fmalloc((size_t)T * I), *u = fmalloc((size_t)T * I);
-    int esz = te->embed->dtype == 0 ? 2 : 4;
-    void *row = xmalloc((size_t)H * esz);
-    int nvis = 0;
-    for (int t = 0; t < T; t++) {
-        float *dst = x + (int64_t)t * H;
-        if (vmask && vmask[t]) { memcpy(dst, vis + (int64_t)nvis++ * H, (size_t)H * 4); continue; }
-        if (ids[t] < 0 || ids[t] >= te->vocab) { fprintf(stderr, "[qwenimage] token id %d out of range\n", ids[t]); exit(1); }
-        st_pread_full(te->embed->fd, row, (int64_t)H * esz, te->embed->off + (int64_t)ids[t] * H * esz, "embed row");
-        if (esz == 2) for (int i = 0; i < H; i++) dst[i] = qi_bf16(((uint16_t *)row)[i]);
-        else memcpy(dst, row, (size_t)H * 4);
-    }
-    free(row);
+    if (vmask) for (int t = 0; t < T; t++) nvis += vmask[t] != 0;
     for (int l = 0; l < te->layers; l++) {
         TeLayer *L = &te->L[l];
         rmsnorm_rows(h, x, L->ln1, T, H, te->eps, 0);
@@ -540,6 +532,40 @@ static float *te_forward_mm(Te *te, const int *ids, int T, const int *pos3, cons
     }
     free(h); free(q); free(k); free(v); free(a); free(g); free(u);
     return x;
+}
+static float *te_forward_mm(Te *te, const int *ids, int T, const int *pos3, const uint8_t *vmask,
+                            const float *vis, int nds, const float *ds){
+    int H = te->hidden;
+    float *x = fmalloc((size_t)T * H);
+    int esz = te->embed->dtype == 0 ? 2 : 4;
+    void *row = xmalloc((size_t)H * esz);
+    int nvis = 0;
+    for (int t = 0; t < T; t++) {
+        float *dst = x + (int64_t)t * H;
+        if (vmask && vmask[t]) { memcpy(dst, vis + (int64_t)nvis++ * H, (size_t)H * 4); continue; }
+        if (ids[t] < 0 || ids[t] >= te->vocab) { fprintf(stderr, "[qwenimage] token id %d out of range\n", ids[t]); exit(1); }
+        st_pread_full(te->embed->fd, row, (int64_t)H * esz, te->embed->off + (int64_t)ids[t] * H * esz, "embed row");
+        if (esz == 2) for (int i = 0; i < H; i++) dst[i] = qi_bf16(((uint16_t *)row)[i]);
+        else memcpy(dst, row, (size_t)H * 4);
+    }
+    free(row);
+#ifdef COLI_VULKAN
+    /* the layers on the device when the chain takes them (qwenimage_chain.h); COLI_VK_QI_TE_CHECK=1 also runs the CPU's and prints how far apart they are */
+    {
+        float *r = qte_run(te, x, T, pos3, vmask, nds, ds);
+        if (r) {
+            if (getenv("COLI_VK_QI_TE_CHECK")) {
+                float *c = te_layers_cpu(te, x, T, pos3, vmask, nds, ds);
+                double en = 0, wn = 0, mx = 0;
+                for (size_t i = 0; i < (size_t)T * H; i++) { double d = (double)r[i] - c[i]; en += d * d; wn += (double)c[i] * c[i]; if (fabs(d) > mx) mx = fabs(d); }
+                fprintf(stderr, "[qwenimage] text encoder check: the device against the CPU, rel %.3e, max|err| %.3e over %d rows\n", sqrt(en / (wn > 0 ? wn : 1)), mx, T);
+                free(c);
+            } else free(x);
+            return r;
+        }
+    }
+#endif
+    return te_layers_cpu(te, x, T, pos3, vmask, nds, ds);
 }
 static float *te_forward(Te *te, const int *ids, int T){
     return te_forward_mm(te, ids, T, NULL, NULL, NULL, 0, NULL);

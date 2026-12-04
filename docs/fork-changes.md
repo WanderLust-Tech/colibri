@@ -50,6 +50,7 @@ the clone that serves port 8000):
 | `context_length` on the model card | `26af52c9` | yes | yes | yes (2026-11-10): `gemma4.exe` and `qwen36.exe` relinked, router restarted |
 | Z-Image-Turbo (text to picture) | `feat/zimage` | yes (`6a506de9`) | yes | yes (2026-11-18), 2.21 |
 | FLUX.2 klein 9B and 4B (text to picture and editing with reference pictures) | local main (2026-12-03) | yes (`0174bb79`) | yes | yes (2026-12-03: text to picture, then editing); both models uninstalled the same day (the user found the pictures mundane), the code stays, 2.45 |
+| Qwen-Image's text encoder on the chain (`qte_run`, 6.4 s to 0.23 s for an edit's prompt) | local `main` (2026-12-04) | no | no | no, 2.53 |
 | Qwen-Image's prompt prefix on the chain (`qic_prefix_run`, an edit's prefix 8.5-10.9 s to 1.1 s) | local `main` (2026-12-04) | no | no | no, 2.52 |
 | Z-Image's noise refiner on the chain (`zimage_chain.h`, steps 2.03 s to 0.89 s) | local `main` (2026-12-04) | no | no | no, 2.51 |
 | Z-Image's VAE decoder on the device (`zimage_vae_vk.h`) | local `main` (2026-12-03) | no | no | no, 2.49 |
@@ -911,6 +912,19 @@ Responses API to chat completions, which is all Codex speaks; the fork's `coli l
 - **Held**: the tiny oracle's VAE stage on the card agrees with diffusers to 7e-7 (the CPU: 8e-7), the 12 serve tests pass with and without a card, 11 mutations of the device
   decoder caught (the shift, a mid resnet, the mid attention, a shortcut, the SiLU of the last norm, a bias, an up block's resnets, the upsample, the groups, the shortcut's bias,
   the channel order).
+
+### 2.53 Qwen-Image's text encoder on the chain (`main`, 2026-12-04; local, not pushed, not deployed)
+
+- **`qte_run`** (`qwenimage_chain.h`): the Qwen3-VL language model's 36 layers as one device chain, modelled on `qwen3embed.c`'s: RMSNorm, q/k/v, head norms, RoPE, grouped-query causal attention (`vkc_attn_w`, position-major),
+  o, residual, MLP, residual, a submission a layer. M-RoPE: the cos/sin table is built on the host with `te_rope`'s arithmetic from the (frame, row, column) positions; deepstack: each feature is scattered into a
+  `[rows][hidden]` table (zero off the picture rows) and added after its layer. `te_forward_mm` is now the embedding rows, then `qte_run` or `te_layers_cpu` (the old loop, unchanged).
+- **Weights**: the int8 matrices go up on first use (6.47 GiB, 2.3 s) and stay when 6 GiB remain free after them; otherwise they go up for an input of 256 rows or more (an edit) and come back after it; short render prompts
+  then stay on the CPU. Declines (CPU): `COLI_VK_QI_TE=cpu`, the chain off, streamed DiT blocks, too little room, a refused matrix, any failure. The device starts with the DiT's weights, so a first call before that runs on the CPU.
+- **Measured** (RTX 5090, run directly): a 608-row edit prompt 6.4 s to 0.23 s (13.4 s to 0.23 s on a busier moment, which hit every CPU stage), a render's encode 1.4 s to 0.09 s, a warm 768x768 edit 18.1 s to 14.9 s.
+  Edit picture 65.9 dB from the CPU encoder's (at most 2 of 255); renders 64.0 and 56.8 dB. Held: the whole-edit oracle against diffusers' pipeline (3 cases, two with the device encoder, two pictures and deepstack) at 3.4e-7
+  against the CPU's layers (`COLI_VK_QI_TE_CHECK=1`) with the RGBA within 1 of 255; the t2i, edit and whole-edit oracles with streamed blocks and on the CPU-only build; 14 serve tests with and without a card;
+  16 of 16 mutations (the M-RoPE axes, cos/sin swapped, the base, the deepstack absent, from the first feature, after the wrong layer or shifted, heads not grouped, wrong norms, the last layer or a residual missing,
+  epsilon, gate/up swapped, embeddings not uploaded) caught by the self-check at 5e-4 or worse (the bound is 1e-5).
 
 ### 2.52 Qwen-Image's prompt prefix on the chain (`main`, 2026-12-04; local, not pushed, not deployed)
 

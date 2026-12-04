@@ -482,6 +482,170 @@ static int qic_prefix_run(Dit *d, const float *x, int L, const int *qlim, const 
     return 1;
 }
 
+/* ---- the text encoder on the device ------------------------------------------------------------------------ */
+
+/* Qwen3-VL's language model (te_layers_cpu) as one chain over the prompt's rows, the way c/qwen3embed.c runs a Qwen3: per layer an RMSNorm,
+ * q, k and v, the head norms, RoPE, causal grouped-query attention, o, the residual, an RMSNorm, gate and up, SwiGLU, down, the residual. What
+ * differs: the rotary table is built on the host from M-RoPE positions (frame, row, column; interleaved sections), and after each of the first
+ * nds layers the vision tower's deepstack feature is added into the picture rows (scattered into a [T][hidden] table here, so it is one add).
+ * The rows come up once (the embeddings, with the pictures' tokens already in place) and the last layer's output comes back, before the
+ * final norm, as te_layers_cpu returns it. The int8 weights go up on the first use (6.95 GB for the 8B, 2 s); COLI_VK_QI_TE=keep keeps them there,
+ * free gives them back after each encode, and the default keeps them when 6 GiB stay free after the upload (otherwise they go up for an encode
+ * and come back, which only an input of 256 rows or more is worth: an edit's 600). COLI_VK_QI_TE=cpu keeps the encoder on the CPU;
+ * COLI_VK_QI_TE_CHECK=1 also runs the CPU's layers and prints how far apart the two are. Declines (the CPU runs it): the chain off, streamed DiT blocks, a device that cannot hold the weights, a matrix it
+ * does not take, any failure (and the chain is not tried again). */
+typedef struct {
+    int decided, on, gave_up, uploaded, keep;
+    VkcBuf *prm, *xu, *csu, *dsu, *x, *nrm, *q, *k, *v, *ctx, *g, *u, *tmp, *cs, *xd;
+    unsigned long long forwards;
+    double ms;
+} QiTe;
+static QiTe g_qte;
+
+static void qte_mats(TeLayer *L, Lin **m) { m[0] = &L->q; m[1] = &L->k; m[2] = &L->v; m[3] = &L->o; m[4] = &L->gate; m[5] = &L->up; m[6] = &L->down; }
+static void qte_free_weights(Te *te) {
+    for (int l = 0; te->L && l < te->layers; l++) {
+        Lin *m[7]; qte_mats(&te->L[l], m);
+        for (int k = 0; k < 7; k++) if (m[k]->vk) { coli_vk_tensor_free((ColiVkTensor *)m[k]->vk); m[k]->vk = NULL; }
+    }
+    if (g_qte.prm) { vkc_free(g_qte.prm); g_qte.prm = NULL; }
+    g_qte.uploaded = 0;
+}
+static void qte_give_up(Te *te, const char *why) {
+    if (!g_qte.gave_up) fprintf(stderr, "[VK] qwenimage text encoder: %s; it runs on the CPU\n", why);
+    g_qte.gave_up = 1;
+    qte_free_weights(te);
+}
+
+static float *qte_run(Te *te, const float *xh, int T, const int *pos3, const uint8_t *vmask, int nds, const float *ds) {
+    const char *pe = getenv("COLI_VK_QI_TE");
+    if ((pe && !strcmp(pe, "cpu")) || g_qte.gave_up || !g_vk_ready) return NULL;   /* the device starts with the transformer's weights: before that, the CPU */
+    if (!g_qte.decided) {
+        g_qte.decided = 1;
+        g_qte.on = vkc_init() && coli_vk_chain_decide("qwenimage", -1, COLI_VK_CHAIN_ON) == COLI_VK_CHAIN_ON;
+    }
+    if (!g_qte.on || g_qic.streamed || vkc_lost()) return NULL;
+    const int D = te->hidden, H = te->heads, Hk = te->kv, hd = te->hd, I = te->inter, nl = te->layers, half = hd / 2;
+    if (hd > 256 || H % Hk || hd % 2 || T < 1 || T > 16384 || D > 8192 || !te->L) return NULL;
+    const size_t Td = (size_t)T * D, rq = (size_t)H * hd, rk = (size_t)Hk * hd, per = (size_t)2 * D + 2 * hd;
+    const double t0 = now_s();
+    if (!g_qte.uploaded) {
+        size_t bytes = 0;
+        for (int l = 0; l < nl; l++) {
+            Lin *m[7]; qte_mats(&te->L[l], m);
+            for (int k = 0; k < 7; k++) {
+                int fmt = m[k]->m.fmt == QI_I8 ? 1 : m[k]->m.fmt == QI_BF16 ? 11 : 10;
+                bytes += coli_vk_tensor_payload(fmt, m[k]->m.K, m[k]->m.N, 0) + coli_vk_buffer_alignment();
+            }
+        }
+        size_t avail = vkc_dev_avail(), need = vkc_fit_reserve() + bytes + ((size_t)2 << 30);
+        if (avail / 10 * 9 < need) {
+            char why[160]; snprintf(why, sizeof why, "the device (%.1f GiB free) does not hold its %.1f GiB of weights and the activations", avail / 1073741824.0, bytes / 1073741824.0);
+            qte_give_up(te, why); return NULL;
+        }
+        /* keep the weights there (a request pays no upload) when 6 GiB stay free after them, or when asked to (keep); otherwise they go up for a request
+         * and come back after it, 2.3 s an encode, which only a long input (an edit's 600 rows, 6 to 13 s on the CPU) is worth */
+        g_qte.keep = (pe && !strcmp(pe, "keep")) || (!(pe && !strcmp(pe, "free")) && avail > bytes && avail - bytes >= ((size_t)6 << 30));
+        if (!g_qte.keep && T < 256) return NULL;
+        for (int l = 0; l < nl; l++) {
+            Lin *m[7]; qte_mats(&te->L[l], m);
+            for (int k = 0; k < 7; k++) if (!qic_tensor(m[k])) { qte_give_up(te, "the device refused a matrix"); return NULL; }
+        }
+        float *arena = malloc((size_t)nl * per * sizeof(float));
+        if (!arena) return NULL;
+        for (int l = 0; l < nl; l++) {
+            const TeLayer *L = &te->L[l]; float *a = arena + (size_t)l * per;
+            memcpy(a, L->ln1, (size_t)D * 4); memcpy(a + D, L->ln2, (size_t)D * 4);
+            memcpy(a + 2 * D, L->qn, (size_t)hd * 4); memcpy(a + 2 * D + hd, L->kn, (size_t)hd * 4);
+        }
+        g_qte.prm = vkc_buf((size_t)nl * per * 4, VKC_DEV);
+        int ok = g_qte.prm && vkc_begin() && vkc_write(g_qte.prm, 0, arena, (size_t)nl * per * 4) && vkc_submit(1);
+        free(arena);
+        if (!ok) { qte_give_up(te, "the device refused the parameters' buffer"); return NULL; }
+        g_qte.uploaded = 1;
+        fprintf(stderr, "[VK] qwenimage text encoder: %d layers on the device (%.2f GiB), %.1f s\n", nl, bytes / 1073741824.0, now_s() - t0);
+    }
+    int ok = vkc_reserve(&g_qte.xu, Td * 4, VKC_UP) && vkc_reserve(&g_qte.csu, (size_t)T * hd * 4, VKC_UP) &&
+             vkc_reserve(&g_qte.x, Td * 4, VKC_DEV) && vkc_reserve(&g_qte.nrm, Td * 4, VKC_DEV) && vkc_reserve(&g_qte.tmp, Td * 4, VKC_DEV) &&
+             vkc_reserve(&g_qte.q, (size_t)T * rq * 4, VKC_DEV) && vkc_reserve(&g_qte.ctx, (size_t)T * rq * 4, VKC_DEV) &&
+             vkc_reserve(&g_qte.k, (size_t)T * rk * 4, VKC_DEV) && vkc_reserve(&g_qte.v, (size_t)T * rk * 4, VKC_DEV) &&
+             vkc_reserve(&g_qte.g, (size_t)T * I * 4, VKC_DEV) && vkc_reserve(&g_qte.u, (size_t)T * I * 4, VKC_DEV) &&
+             vkc_reserve(&g_qte.cs, (size_t)T * hd * 4, VKC_DEV) && vkc_reserve(&g_qte.xd, Td * 4, VKC_DOWN) &&
+             (nds <= 0 || !vmask || vkc_reserve(&g_qte.dsu, (size_t)nds * Td * 4, VKC_UP));
+    if (!ok) { qte_give_up(te, "the device refused the activations' buffers"); return NULL; }
+    memcpy(vkc_ptr(g_qte.xu), xh, Td * sizeof(float));
+    {   /* the rotary table, te_rope's arithmetic: frequency i follows the frame, row or column position (interleaved), or the row's index with no pictures */
+        float *u = vkc_ptr(g_qte.csu), *inv = malloc((size_t)half * sizeof(float));
+        int *axis = malloc((size_t)half * sizeof(int));
+        if (!inv || !axis) { free(inv); free(axis); return NULL; }
+        for (int i = 0; i < half; i++) {
+            inv[i] = 1.f / powf(te->theta, (float)(2 * i) / (float)hd);
+            axis[i] = !pos3 || !te->mrope_ok ? 0 : (i % 3 == 1 && i < 3 * te->mrope[1]) ? 1 : (i % 3 == 2 && i < 3 * te->mrope[2]) ? 2 : 0;
+        }
+        #pragma omp parallel for schedule(static)
+        for (int t = 0; t < T; t++)
+            for (int i = 0; i < half; i++) {
+                float a = (float)(pos3 ? pos3[3 * t + axis[i]] : t) * inv[i];
+                u[(size_t)t * hd + 2 * i] = cosf(a); u[(size_t)t * hd + 2 * i + 1] = sinf(a);
+            }
+        free(inv); free(axis);
+    }
+    int nvis = 0;
+    if (vmask) for (int t = 0; t < T; t++) nvis += vmask[t] != 0;
+    if (nds > 0 && vmask && nvis) {   /* the deepstack features, each at the picture rows' places in a [T][hidden] table, zero elsewhere */
+        float *d = vkc_ptr(g_qte.dsu);
+        memset(d, 0, (size_t)nds * Td * sizeof(float));
+        for (int l = 0; l < nds; l++)
+            for (int t = 0, j = 0; t < T; t++)
+                if (vmask[t]) memcpy(d + (size_t)l * Td + (size_t)t * D, ds + ((size_t)l * nvis + j++) * D, (size_t)D * sizeof(float));
+    }
+    const float scale = 1.f / sqrtf((float)hd);
+    VkcRope rq_ = {T * H, H, 0, (int)rq, hd, half, 0, hd}, rk_ = {T * Hk, Hk, 0, (int)rk, hd, half, 0, hd};
+    VkcEw add = {VKC_EW_ADD, T * D, 1, 1, 0, 1, 0, 0, 0, 0, 0, 1.f}, act = {VKC_EW_SWIGLU, T * I, 1, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
+    ok = vkc_begin() && vkc_copy(g_qte.x, 0, g_qte.xu, 0, Td) && vkc_copy(g_qte.cs, 0, g_qte.csu, 0, (size_t)T * hd);
+    for (int l = 0; ok && l < nl; l++) {
+        Lin *m[7]; qte_mats(&te->L[l], m);
+        const int wb = (int)(l * per);
+        VkcNorm n1 = {T, D, 1, 0, D, D, 0, D, D, wb, 0, 0, te->eps, 1.f}, n2 = {T, D, 1, 0, D, D, 0, D, D, wb + D, 0, 0, te->eps, 1.f};
+        VkcNorm qn = {T * H, hd, H, 0, (int)rq, hd, 0, (int)rq, hd, wb + 2 * D, 0, 0, te->eps, 1.f};
+        VkcNorm kn = {T * Hk, hd, Hk, 0, (int)rk, hd, 0, (int)rk, hd, wb + 2 * D + hd, 0, 0, te->eps, 1.f};
+        VkcAttnW a;
+        memset(&a, 0, sizeof a);
+        a.a = (VkcAttn){.S = T, .H = H, .KVH = Hk, .hd = hd, .pos_base = 0, .cap = T, .q_off = 0, .q_row = (int)rq, .q_seg = hd, .o_off = 0,
+                        .o_row = (int)rq, .scale = scale, .k_off = 0, .v_off = 0};
+        a.vd = hd; a.kv_pm = 1;
+        ok = vkc_norm(g_qte.x, g_qte.prm, g_qte.nrm, &n1) &&
+             vkc_matmul(qic_tensor(m[0]), g_qte.nrm, 0, g_qte.q, 0, T) && vkc_matmul(qic_tensor(m[1]), g_qte.nrm, 0, g_qte.k, 0, T) &&
+             vkc_matmul(qic_tensor(m[2]), g_qte.nrm, 0, g_qte.v, 0, T) &&
+             vkc_norm(g_qte.q, g_qte.prm, g_qte.q, &qn) && vkc_norm(g_qte.k, g_qte.prm, g_qte.k, &kn) &&
+             vkc_rope(g_qte.q, g_qte.cs, &rq_) && vkc_rope(g_qte.k, g_qte.cs, &rk_) &&
+             vkc_attn_w(g_qte.q, g_qte.k, g_qte.v, g_qte.ctx, NULL, NULL, NULL, &a) &&
+             vkc_matmul(qic_tensor(m[3]), g_qte.ctx, 0, g_qte.tmp, 0, T) && vkc_ew(g_qte.x, g_qte.x, g_qte.tmp, NULL, NULL, &add) &&
+             vkc_norm(g_qte.x, g_qte.prm, g_qte.nrm, &n2) &&
+             vkc_matmul(qic_tensor(m[4]), g_qte.nrm, 0, g_qte.g, 0, T) && vkc_matmul(qic_tensor(m[5]), g_qte.nrm, 0, g_qte.u, 0, T) &&
+             vkc_ew(g_qte.g, g_qte.g, g_qte.u, NULL, NULL, &act) &&
+             vkc_matmul(qic_tensor(m[6]), g_qte.g, 0, g_qte.tmp, 0, T) && vkc_ew(g_qte.x, g_qte.x, g_qte.tmp, NULL, NULL, &add);
+        if (ok && vmask && nvis && l < nds) {          /* deepstack: a visual feature into the picture rows after the layer */
+            VkcEw dsa = {VKC_EW_ADD, T * D, 1, 1, 0, 1, 0, 0, (int)((size_t)l * Td), 0, 0, 1.f};
+            ok = vkc_ew(g_qte.x, g_qte.x, g_qte.dsu, NULL, NULL, &dsa);
+        }
+        ok = ok && vkc_submit(0) && vkc_begin();   /* a submission a layer: no single one runs for long */
+    }
+    ok = ok && vkc_copy(g_qte.xd, 0, g_qte.x, 0, Td) && vkc_submit(1);
+    if (!ok) {
+        if (!vkc_lost()) { vkc_finish(); coli_vk_mark_lost_dev(0); }
+        qte_give_up(te, "a frame failed (the device was lost)");
+        return NULL;
+    }
+    float *out = malloc(Td * sizeof(float));
+    if (!out) return NULL;
+    memcpy(out, vkc_ptr(g_qte.xd), Td * sizeof(float));
+    g_qte.forwards++;
+    g_qte.ms += (now_s() - t0) * 1e3;
+    if (!g_qte.keep) qte_free_weights(te);
+    return out;
+}
+
 static void qic_report(void) {
     if (!g_qic.ok || !g_qic.steps) return;
     VkcStats st; vkc_stats(&st);

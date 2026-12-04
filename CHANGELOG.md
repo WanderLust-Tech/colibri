@@ -5,6 +5,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Qwen-Image: the text encoder on the card
+
+The Qwen3-VL language model that reads an edit's instruction and pictures (and a render's prompt) runs on the Vulkan chain, with M-RoPE and the vision tower's deepstack features: an edit's 608-row prompt took 6.4 s on the CPU and takes 0.23 s
+on an RTX 5090 (the weights, 6.47 GiB, go up once, 2.3 s, and stay while the card has room); a warm 768x768 edit went from 18.1 s to 14.9 s run directly, the picture within 2 of 255 of the CPU encoder's.
+`COLI_VK_QI_TE=cpu` keeps it on the CPU. [docs/qwen-image.md](docs/qwen-image.md), [docs/fork-changes.md](docs/fork-changes.md) 2.53
+
 ### Qwen-Image edits: the prompt's prefix on the card
 
 An edit's reference prefix (the pictures' and the instruction's keys and values through the 32 blocks), which ran on the CPU, runs on the Vulkan chain: 8.5 to 10.9 s became 1.1 s on an RTX 5090, a warm 768x768

@@ -413,6 +413,17 @@ and is 1.1 s on an RTX 5090 (3.0 s the first time, with the buffers and pipeline
 step 0.87 to 1.36 s to 0.54 s; the picture is 68.8 dB from the CPU prefix's (at most 1 of 255). What is left of an edit's encode, from the
 `edit encode:` lines on stderr: the vision tower 3.4 s (576 tokens), the text encoder 6.4 s (608 tokens), the VAE encoder 1.8 to 2.2 s.
 
+The text encoder (Qwen3-VL's language model, 36 layers, 6.95 GB in int8) runs on the device too (`qte_run` in `qwenimage_chain.h`), the way
+`c/qwen3embed.c` runs a Qwen3: one chain over the prompt's rows, a submission a layer. The M-RoPE table is built on the host from the rows'
+(frame, row, column) positions, the pictures' tokens are already in the embedding rows that go up, and the vision tower's deepstack features
+are added into the picture rows after the first layers (scattered into a [rows][hidden] table, one add each). The weights go up on the first
+use (2.3 s for 6.47 GiB) and stay when 6 GiB remain free after them (`COLI_VK_QI_TE=keep` / `free` force it; with `free` or too little room
+only an input of 256 rows or more uses the device, an edit's, since a short render prompt is cheaper on the CPU than an upload);
+`COLI_VK_QI_TE=cpu` keeps it on the CPU, `COLI_VK_QI_TE_CHECK=1` runs both and prints their distance. On an RTX 5090 a 608-row edit
+prompt went from 6.4 s (13 s on a busier moment) to 0.23 s, a render's encode from 1.4 s to 0.09 s, a warm 768x768 edit run directly from 18.1 s
+to 14.9 s; the edit's picture is 65.9 dB from the CPU encoder's (at most 2 of 255), the renders' 64.0 and 56.8 dB. The hidden states differ from
+the CPU's by 1.7e-3 relative on the real model (3.4e-7 on the tiny one, which has two pictures and deepstack): 36 layers and a few outlier channels.
+
 Measured on a Radeon 780M (an integrated GPU sharing the RAM of the 8-core Zen 4
 above), 8 steps:
 
