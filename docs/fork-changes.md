@@ -50,6 +50,7 @@ the clone that serves port 8000):
 | `context_length` on the model card | `26af52c9` | yes | yes | yes (2026-11-10): `gemma4.exe` and `qwen36.exe` relinked, router restarted |
 | Z-Image-Turbo (text to picture) | `feat/zimage` | yes (`6a506de9`) | yes | yes (2026-11-18), 2.21 |
 | FLUX.2 klein 9B and 4B (text to picture and editing with reference pictures) | local main (2026-12-03) | yes (`0174bb79`) | yes | yes (2026-12-03: text to picture, then editing); both models uninstalled the same day (the user found the pictures mundane), the code stays, 2.45 |
+| The dashboard's tool-group picker (Web, Files, Git, Write chips beside the Tools switch; `colibri_tools` as a list) | local `main` (2026-12-05) | no | no | no, 2.60 |
 | Keys of their own for the router (`coli key`, `api_keys.py`, the dashboard's API keys section; each runs models and uses only the tool groups it was given) | `main` (2026-12-05) | yes (`7ff655c3`) | yes | yes (2026-12-05): `web/dist` rebuilt (backup `dist.prev-keys`), router restarted, 2.59 |
 | The dashboard's JSON chip for JoyCaption captions (`caption.ts`, `CaptionModes`, `streamChat`'s `responseFormat`) | `main` (2026-12-05) | yes (`688e6969`) | yes | yes (2026-12-05): `web/dist` rebuilt in the live clone (backup `dist.prev-json`), 2.58 |
 | The register-blocked int8 GEMM (`chain_gemm.comp` QO = 2, `COLI_VK_CHAIN_GEMM_QO`; Z-Image step 0.77 to 0.68 s, Qwen-Image denoise 6.8 to 5.8 s) | `main` (2026-12-05) | yes (`b9accc9d`) | yes | yes (2026-12-05): `zimage.exe`, `qwenimage.exe`, `qwen36.exe`, `gemma4.exe` rebuilt (backups `.prev-qo`), router restarted, 2.57 |
@@ -918,6 +919,14 @@ Responses API to chat completions, which is all Codex speaks; the fork's `coli l
 - **Held**: the tiny oracle's VAE stage on the card agrees with diffusers to 7e-7 (the CPU: 8e-7), the 12 serve tests pass with and without a card, 11 mutations of the device
   decoder caught (the shift, a mid resnet, the mid attention, a shortcut, the SiLU of the last norm, a bias, an up block's resnets, the upsample, the groups, the shortcut's bias,
   the channel order).
+
+### 2.60 The dashboard's tool-group picker (`main`, 2026-12-05; local, not pushed, `web/dist` not rebuilt in the live clone)
+
+- **`lib/toolGroups.ts`**: `enabledGroups(listing)` (the groups with a tool the router has on, in the docs' order: web, files, git, write), `toolsRequest(listing, off)` (`true` with every enabled group ticked, the ticked groups when some are off, nothing when none is), `toggleGroup` (the last ticked group cannot be turned off). What is kept in `localStorage` (`colibri.toolsOff`) is the groups turned **off**, so a group the router adds later starts on and a stored off for a group that is not offered costs nothing. `streamChat`'s `tools` is `boolean | string[]`, sent as `colibri_tools`.
+- **The chat**: with the Tools switch on and more than one group on, a chip for each (`aria-pressed`, the Tools chip's look); six languages. The router already took group names (`builtin_tools.pick`), so nothing changed on its side. A scoped key's listing (2.59) has only what it may use, so the chips follow.
+- **Held**: 14 new tests (the logic, the request body, the six languages), 462 web tests, `tools_groups_ui.py` (17 checks in Edge against a fixture router: off sends nothing, all sends true, fewer sends the list, a reload keeps it, the last group stays, one group has no picker, a stored off for a group that is not offered changes nothing), both themes looked at.
+- **Also** (the test fixture): `test_router.UnloadTest.test_a_model_that_is_answering_goes_when_it_has_finished` failed on this machine since before 2.59. The fake models pointed at the system temp folder and `GET /v1/models/installed` looks inside a model's folder (one level of sub-folders) the first time it is asked: 1.4 s with a large temp folder, so the test's first status call waited for the slow request and saw the worker already stopped. They now share an empty private folder; 372 tests of the suites that use it pass. Not a router bug.
+- **Note** (the shell): in a shell whose working directory has a lowercase drive letter (`d:`), `vitest` fails every suite with `Cannot read properties of undefined (reading 'config')`; from `D:` it runs. Nothing in the code.
 
 ### 2.59 Keys of their own for the router (`main`, 2026-12-05; pushed (fork `7ff655c3`) and deployed: `web/dist` rebuilt in the live clone (backup `web/dist.prev-keys`), router restarted; a throwaway key made, tried and removed on the live router)
 

@@ -795,8 +795,9 @@ export interface StreamChatOptions {
   enableThinking: boolean
   cacheSlot?: number
   /* Let the router run its built-in tools while it answers (`colibri_tools: true`, docs/builtin-tools.md). The model's own
-     tool calls are not forwarded; what the router does arrives through onTool. */
-  tools?: boolean
+     tool calls are not forwarded; what the router does arrives through onTool. `true` offers every tool that is on; a list names the groups (or tools)
+     to offer (lib/toolGroups.ts), so a chat pays context only for those. */
+  tools?: boolean | string[]
   /* The request's `response_format` (docs/json-mode.md): a JSON object, a schema or a grammar the engine keeps the answer inside. The
      engine refuses it with thinking on, so the caller turns thinking off for the request. */
   responseFormat?: object
@@ -826,7 +827,7 @@ export async function streamChat(options: StreamChatOptions): Promise<StreamChat
       max_completion_tokens: options.maxTokens,
       enable_thinking: options.enableThinking,
       ...(options.cacheSlot === undefined ? {} : { cache_slot: options.cacheSlot }),
-      ...(options.tools ? { colibri_tools: true } : {}),
+      ...(options.tools ? { colibri_tools: options.tools } : {}),
       ...(options.responseFormat ? { response_format: options.responseFormat } : {}),
       stream: true,
       stream_options: { include_usage: true },

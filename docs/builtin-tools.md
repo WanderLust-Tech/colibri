@@ -168,7 +168,7 @@ were caught. The dashboard's section: 23 tests of the library, the requests and 
 
 - **The dashboard** (pushed, live since 2026-11-26): a Tools switch next to Reasoning, shown when the router has tools on; a card per call with its result as plain text (never
   markup); an approval card with the summary, a countdown and Allow / Allow always / Decline; a read-only line in Settings saying what the router allows and that
-  it is changed with `coli tools allow`, with no control that changes it. It sends `colibri_tools: true` and has no group picker. 374 tests, and a headless-browser
+  it is changed with `coli tools allow`, with no control that changes it. It sends `colibri_tools: true`, or, when the person has ticked fewer groups with the chips beside the Tools switch (Web, Files, Git, Write, those the router has on), the list of the ticked groups. 374 tests, and a headless-browser
   check against a fixture server. Not tried against a real router and model.
 - **The VS Code extension** (0.29.0, pushed; vsix built, not installed): it keeps its own loop, lists the router's tools (`GET /v1/tools`), offers them as
   `colibri-router__<tool>` next to its own and MCP tools, and calls `POST /v1/tools/NAME`, sending `confirm: true` only after its own approval flow. Permission
@@ -179,5 +179,5 @@ were caught. The dashboard's section: 23 tests of the library, the requests and 
 
 ## Not built
 
-Per-key folders, rate limits or model lists for a key of its own, a `coli chat` that uses these tools, a group picker in the dashboard, the extension reading `WebFetch` rules for `web_fetch`, a regex search
+Per-key folders, rate limits or model lists for a key of its own, a `coli chat` that uses these tools, the extension reading `WebFetch` rules for `web_fetch`, a regex search
 (deliberately: a pattern the model writes can hang the router).

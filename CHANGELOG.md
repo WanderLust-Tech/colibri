@@ -5,6 +5,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Dashboard: choose the tool groups a chat offers
+
+With Tools on, a chip for each tool group the router has on (Web, Files, Git, Write) lets a chat offer only some of them, so it pays context tokens only for those. All ticked sends `colibri_tools: true` as before; fewer sends the list of groups.
+[docs/howto-dashboard.md](docs/howto-dashboard.md), [docs/fork-changes.md](docs/fork-changes.md) 2.60
+
+### Tests
+
+The fake models of `tests/test_router.py` point at an empty private folder instead of the system temp folder: `test_a_model_that_is_answering_goes_when_it_has_finished` failed where that folder was large.
+
 ### Keys of their own for the router
 
 `coli key add NAME --tools web,git` (or the dashboard's Settings, System, or `POST /v1/keys`) makes an API key that runs models and uses only the built-in tool groups it was given: no policy, approvals,

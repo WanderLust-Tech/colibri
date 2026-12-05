@@ -68,6 +68,7 @@ import { CAPTION_JSON_FORMAT, captionPrompt, clampWords, DEFAULT_WORDS, isCaptio
 import { ToolTurn } from "@/components/ToolParts"
 import { ToolsAccess } from "@/components/ToolsAccess"
 import { ApiKeys } from "@/components/ApiKeys"
+import { enabledGroups, formatOff, parseOff, toggleGroup, toolsRequest } from "@/lib/toolGroups"
 import { useVoice } from "@/lib/useVoice"
 import { pickVoiceModels } from "@/lib/voice"
 import LibraryPanel from "@/components/LibraryPanel"
@@ -208,6 +209,9 @@ export default function App() {
   const chatInfo = modelInfos.find((info) => info.id === model)
   const toolsAvailable = hasTools(toolsListing) && !imageMode && !musicModels[model] && (!chatInfo || isChatModel(chatInfo))
   const toolsActive = toolsAvailable && toolsOn
+  /* Which tool groups a chat offers: the ones turned off are kept (a group the router adds later starts on). */
+  const [toolsOff, setToolsOff] = useState(() => parseOff(stored(localStorage, "colibri.toolsOff", "")))
+  const toolGroups = enabledGroups(toolsListing)
   const editLimit = imageMode ? editLimits[model] : undefined
   const canEdit = Boolean(editLimit)
   const attached = canEdit ? pictures : []
@@ -234,6 +238,9 @@ export default function App() {
   useEffect(() => {
     try { localStorage.setItem("colibri.tools", toolsOn ? "1" : "") } catch { /* restricted storage mode */ }
   }, [toolsOn])
+  useEffect(() => {
+    try { localStorage.setItem("colibri.toolsOff", formatOff(toolsOff)) } catch { /* restricted storage mode */ }
+  }, [toolsOff])
   useEffect(() => {
     try { localStorage.setItem("colibri.imageSize", sizeKey(imageSize)); localStorage.setItem("colibri.imageSteps", String(imageSteps)) } catch { /* restricted storage mode */ }
   }, [imageSize, imageSteps])
@@ -426,7 +433,7 @@ export default function App() {
         /* The engine refuses a grammar with thinking on, so a JSON caption goes out with it off. */
         enableThinking: captionJsonActive ? false : thinking,
         cacheSlot: supportsCacheSlots(health) ? cacheSlot : undefined,
-        tools: toolsActive,
+        tools: toolsActive ? toolsRequest(toolsListing, toolsOff) : undefined,
         responseFormat: captionJsonActive ? CAPTION_JSON_FORMAT : undefined,
         signal: controller.signal,
         onTool: (event) => {
@@ -974,6 +981,10 @@ export default function App() {
               <button type="button" className="reasoning-chip" aria-pressed={thinking && !captionJsonActive} disabled={captionJsonActive}
                 title={captionJsonActive ? t("caption.jsonThinking") : undefined} onClick={() => setThinking(value => !value)}><BrainCircuit />{t("sidebar.reasoning")}</button>
               {toolsAvailable && <button type="button" className="reasoning-chip" aria-pressed={toolsOn} title={t("tools.chipHelp")} onClick={() => setToolsOn(value => !value)}><Wrench />{t("tools.chip")}</button>}
+              {toolsActive && toolGroups.length > 1 && <span className="tool-groups" role="group" aria-label={t("tools.groupsLabel")}>
+                {toolGroups.map(group => <button key={group} type="button" className="reasoning-chip tool-group-chip" aria-pressed={!toolsOff.includes(group)}
+                  title={t("tools.groupHelp", { group: t(`tools.group.${group}`) })} onClick={() => setToolsOff(off => toggleGroup(toolsListing, off, group))}>{t(`tools.group.${group}`)}</button>)}
+              </span>}
               {voice.available && <VoiceControls state={voice.state} level={voice.level} replies={speakReplies} onReplies={() => { setSpeakReplies((value) => !value); voice.stopSpeaking() }}
                 handsFree={handsFree} onHandsFree={() => { if (handsFree) { setHandsFree(false); voice.cancel() } else { setHandsFree(true); if (voice.state === "idle" && !loading) void voice.listen() } }}
                 onListen={() => void voice.listen()} onFinish={voice.finish} onStop={() => { setHandsFree(false); voice.cancel() }} />}

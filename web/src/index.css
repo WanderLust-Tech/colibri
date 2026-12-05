@@ -374,6 +374,10 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .tools-write, .tools-web { display: flex; align-items: center; gap: 7px; font-size: 12px; }
 .tools-file code { overflow-wrap: anywhere; word-break: break-all; }
 
+/* The chat's tool groups, beside the Tools switch. */
+.tool-groups { display: flex; flex-wrap: wrap; gap: 4px; }
+.tool-group-chip { padding: 5px 9px; font-size: 10px; }
+
 /* Settings -> System: the router's keys of their own; the key just made is shown once. */
 .key-made { display: grid; gap: 8px; margin: 10px 0; padding: 12px 14px; border: 1px solid rgba(230,170,60,.55); border-radius: 10px; background: rgba(230,170,60,.10); }
 .key-secret { overflow-wrap: anywhere; word-break: break-all; font-size: 12px; user-select: all; background: none; padding: 0; }
