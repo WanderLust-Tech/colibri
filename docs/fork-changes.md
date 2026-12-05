@@ -50,7 +50,7 @@ the clone that serves port 8000):
 | `context_length` on the model card | `26af52c9` | yes | yes | yes (2026-11-10): `gemma4.exe` and `qwen36.exe` relinked, router restarted |
 | Z-Image-Turbo (text to picture) | `feat/zimage` | yes (`6a506de9`) | yes | yes (2026-11-18), 2.21 |
 | FLUX.2 klein 9B and 4B (text to picture and editing with reference pictures) | local main (2026-12-03) | yes (`0174bb79`) | yes | yes (2026-12-03: text to picture, then editing); both models uninstalled the same day (the user found the pictures mundane), the code stays, 2.45 |
-| Keys of their own for the router (`coli key`, `api_keys.py`, the dashboard's API keys section; each runs models and uses only the tool groups it was given) | local `main` (2026-12-05) | no | no | no, 2.59 |
+| Keys of their own for the router (`coli key`, `api_keys.py`, the dashboard's API keys section; each runs models and uses only the tool groups it was given) | `main` (2026-12-05) | yes (`7ff655c3`) | yes | yes (2026-12-05): `web/dist` rebuilt (backup `dist.prev-keys`), router restarted, 2.59 |
 | The dashboard's JSON chip for JoyCaption captions (`caption.ts`, `CaptionModes`, `streamChat`'s `responseFormat`) | `main` (2026-12-05) | yes (`688e6969`) | yes | yes (2026-12-05): `web/dist` rebuilt in the live clone (backup `dist.prev-json`), 2.58 |
 | The register-blocked int8 GEMM (`chain_gemm.comp` QO = 2, `COLI_VK_CHAIN_GEMM_QO`; Z-Image step 0.77 to 0.68 s, Qwen-Image denoise 6.8 to 5.8 s) | `main` (2026-12-05) | yes (`b9accc9d`) | yes | yes (2026-12-05): `zimage.exe`, `qwenimage.exe`, `qwen36.exe`, `gemma4.exe` rebuilt (backups `.prev-qo`), router restarted, 2.57 |
 | Diffusion steps: the int8 GEMM at two token tiles (`vkc_gemm_tt`, `COLI_VK_CHAIN_GEMM_TT`), the chain profile printed; Z-Image step 0.86 to 0.77 s | `main` (2026-12-04) | yes (`d4e610b4`) | yes | yes (2026-12-04: `vk_chain.o`, `zimage.exe`, `qwenimage.exe` rebuilt in the live clone, backups `*.prev-tt`, router restarted; through the router a warm Z-Image render 8.6 s, Qwen-Image 8.3 s, an edit's denoise 3.76 s), 2.56 |
@@ -919,7 +919,7 @@ Responses API to chat completions, which is all Codex speaks; the fork's `coli l
   decoder caught (the shift, a mid resnet, the mid attention, a shortcut, the SiLU of the last norm, a bias, an up block's resnets, the upsample, the groups, the shortcut's bias,
   the channel order).
 
-### 2.59 Keys of their own for the router (`main`, 2026-12-05; local, not pushed, not deployed)
+### 2.59 Keys of their own for the router (`main`, 2026-12-05; pushed (fork `7ff655c3`) and deployed: `web/dist` rebuilt in the live clone (backup `web/dist.prev-keys`), router restarted; a throwaway key made, tried and removed on the live router)
 
 - **`c/api_keys.py`**: `api-keys.json` (setup folder, `COLI_API_KEYS`): name, SHA-256 of the key, tools. `add` (a `coli-` key of 256 random bits, shown once), `remove`, `find` (every hash compared with `hmac.compare_digest`),
   `check_tools` (group names `web`, `files`, `git` and read-only tool names; **`write` and its four tools are refused**), `restrict(policy, entry)` (the policy with every tool the key may not use added to `disabled`, so the listing, a direct
