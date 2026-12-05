@@ -50,7 +50,7 @@ the clone that serves port 8000):
 | `context_length` on the model card | `26af52c9` | yes | yes | yes (2026-11-10): `gemma4.exe` and `qwen36.exe` relinked, router restarted |
 | Z-Image-Turbo (text to picture) | `feat/zimage` | yes (`6a506de9`) | yes | yes (2026-11-18), 2.21 |
 | FLUX.2 klein 9B and 4B (text to picture and editing with reference pictures) | local main (2026-12-03) | yes (`0174bb79`) | yes | yes (2026-12-03: text to picture, then editing); both models uninstalled the same day (the user found the pictures mundane), the code stays, 2.45 |
-| Z-Image's time shift (`--shift`, `/shift`, `"shift"` in a request, a chip in the dashboard; the default is the old picture bit for bit) | local `main` (2026-12-05) | no | no | no, 2.64 |
+| Z-Image's time shift (`--shift`, `/shift`, `"shift"` in a request, a chip in the dashboard; the default is the old picture bit for bit) | `main` (2026-12-05) | yes (`9d157eee`) | yes | yes (2026-12-05): `zimage.exe` and `web/dist` rebuilt (backups `.prev-shift`), router restarted, 2.64 |
 | Qwen-Image's vision-tower mergers on the chain (`qvt_merge_dev`; the encoder LayerNorm up to 4608 wide); a warm tower 0.55 s to 0.41 s | `main` (2026-12-05) | yes (`06624797`) | yes | yes (2026-12-05): `qwenimage.exe` and `vk_chain.o` rebuilt (backups `.prev-merge`), router restarted, 2.63 |
 | `coli run --tools` (one question to a router, the answer alone on stdout, the trace on stderr) | `main` (2026-12-05) | yes (`f36143d6`) | yes | yes (2026-12-05): live clone fast-forwarded, no build or restart, 2.62 |
 | `coli chat --tools` (the router runs the tools for the terminal chat; asks before a change; `/tools`) | `main` (2026-12-05) | yes (`1e60f746`) | yes | yes (2026-12-05): live clone fast-forwarded, no build or restart, 2.61 |
@@ -924,7 +924,7 @@ Responses API to chat completions, which is all Codex speaks; the fork's `coli l
   decoder caught (the shift, a mid resnet, the mid attention, a shortcut, the SiLU of the last norm, a bias, an up block's resnets, the upsample, the groups, the shortcut's bias,
   the channel order).
 
-### 2.64 Z-Image's time shift (`main`, 2026-12-05; local, not pushed, not deployed)
+### 2.64 Z-Image's time shift (`main`, 2026-12-05; pushed (fork `9d157eee`) and deployed: `zimage.exe` rebuilt in the live clone (backup `.prev-shift`), `web/dist` rebuilt (backup `web/dist.prev-shift`), router restarted; through the router the default and `shift: 3` give the same PNG byte for byte, `shift: 6` another, `shift: 11` a 400; the listing carries `image.shift` once the model has run)
 
 - **Why**: the model's own demo (the Tongyi-MAI Space) has a "Time Shift" slider, 1.0 to 10.0, default 3.0, which is `FlowMatchEulerDiscreteScheduler(shift=...)`. colibrì read the value from the checkpoint's `scheduler_config.json` (3) and offered no way to change it.
 - **`zimage.c`**: `engine_sample` and `engine_generate` take a `shift` (0: the checkpoint's); `check_shift` holds a request to 1 to 10 (`SHIFT_MIN`, `SHIFT_MAX`); `GEN {"shift": X}` and `zimage --shift X`; READY gains `"shift": {"default": 3, "min": 1, "max": 10}` and the IMAGE header the value used. The oracle is untouched.
