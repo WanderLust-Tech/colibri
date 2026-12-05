@@ -50,6 +50,7 @@ the clone that serves port 8000):
 | `context_length` on the model card | `26af52c9` | yes | yes | yes (2026-11-10): `gemma4.exe` and `qwen36.exe` relinked, router restarted |
 | Z-Image-Turbo (text to picture) | `feat/zimage` | yes (`6a506de9`) | yes | yes (2026-11-18), 2.21 |
 | FLUX.2 klein 9B and 4B (text to picture and editing with reference pictures) | local main (2026-12-03) | yes (`0174bb79`) | yes | yes (2026-12-03: text to picture, then editing); both models uninstalled the same day (the user found the pictures mundane), the code stays, 2.45 |
+| The dashboard's JSON chip for JoyCaption captions (`caption.ts`, `CaptionModes`, `streamChat`'s `responseFormat`) | local `main` (2026-12-05) | no | no | no (needs `web/dist` rebuilt), 2.58 |
 | The register-blocked int8 GEMM (`chain_gemm.comp` QO = 2, `COLI_VK_CHAIN_GEMM_QO`; Z-Image step 0.77 to 0.68 s, Qwen-Image denoise 6.8 to 5.8 s) | `main` (2026-12-05) | yes (`b9accc9d`) | yes | yes (2026-12-05): `zimage.exe`, `qwenimage.exe`, `qwen36.exe`, `gemma4.exe` rebuilt (backups `.prev-qo`), router restarted, 2.57 |
 | Diffusion steps: the int8 GEMM at two token tiles (`vkc_gemm_tt`, `COLI_VK_CHAIN_GEMM_TT`), the chain profile printed; Z-Image step 0.86 to 0.77 s | `main` (2026-12-04) | yes (`d4e610b4`) | yes | yes (2026-12-04: `vk_chain.o`, `zimage.exe`, `qwenimage.exe` rebuilt in the live clone, backups `*.prev-tt`, router restarted; through the router a warm Z-Image render 8.6 s, Qwen-Image 8.3 s, an edit's denoise 3.76 s), 2.56 |
 | Z-Image's VAE mid attention on the chain (`zvv_attn`, `chain_attnf.comp` bidirectional mode; warm 1024 decode 2.16 s to 1.11 s) | `main` (2026-12-04) | yes (`a56c6e45`) | yes | yes (2026-12-04: `vk_chain.o` and `zimage.exe` rebuilt in the live clone, backups `*.prev-vaeattn`, router restarted; through the router a warm 1024 render 9.5 s, decode 1.28 s), 2.55 |
@@ -916,6 +917,15 @@ Responses API to chat completions, which is all Codex speaks; the fork's `coli l
 - **Held**: the tiny oracle's VAE stage on the card agrees with diffusers to 7e-7 (the CPU: 8e-7), the 12 serve tests pass with and without a card, 11 mutations of the device
   decoder caught (the shift, a mid resnet, the mid attention, a shortcut, the SiLU of the last norm, a bias, an up block's resnets, the upsample, the groups, the shortcut's bias,
   the channel order).
+
+### 2.58 The dashboard's JSON chip for captions (`main`, 2026-12-05; local, not pushed, `web/dist` not rebuilt in the live clone)
+
+- **`CAPTION_JSON_FORMAT`** and **`CAPTION_JSON_PROMPT`** (`web/src/lib/caption.ts`): the schema tried on the real model with a picture (`caption`, `mood`, `tags`, all required: the engine's subset takes no optional properties) and the sentence that names
+  the keys (the grammar decides what is allowed, the prompt what the model means to say); `captionPrompt(mode, length, words, json)` appends it. `streamChat` takes `responseFormat` and sends it as `response_format`.
+- **`CaptionModes`**: a JSON chip (`aria-pressed`, the tools chip's look, kept in `localStorage` as `colibri.captionJson`); toggling it rewrites the prompt a picked mode wrote. With it on, the dashboard sends `response_format` and **`enable_thinking: false`**
+  (the engine answers 400 to a grammar with thinking on). Six locales.
+- **Held**: 2 new tests of the prompt and the schema, 1 of the request body (the field is sent only when asked for), 425 web tests passing, `tsc -b` clean. A real request with a picture through the live router, the dashboard's exact body: 21.6 s with the model
+  loading, valid JSON with the three keys and nothing else.
 
 ### 2.57 The register-blocked int8 GEMM (`main`, 2026-12-05; pushed (fork `b9accc9d`) and deployed: `zimage.exe` and `qwenimage.exe` rebuilt, then `qwen36.exe` and `gemma4.exe` too (backups `.prev-qo`), router restarted; a warm 1024x1024 Z-Image render through the router 6.8 s)
 

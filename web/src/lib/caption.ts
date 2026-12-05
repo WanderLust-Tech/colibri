@@ -40,8 +40,31 @@ export function clampWords(value: number | string): number {
   return Math.min(MAX_WORDS, Math.max(MIN_WORDS, Math.round(n)))
 }
 
-/* The prompt for a mode and a length (`words` only matters for the length "words"). */
-export function captionPrompt(mode: CaptionMode, length: CaptionLength = "any", words: number = DEFAULT_WORDS): string {
+/* JSON mode (docs/json-mode.md, docs/joycaption.md "Several pictures, and JSON mode"): the shape that was tried on the real model
+   with a picture, a `caption`, a `mood` and `tags`. Every property is required (the engine's schema subset takes no optional ones). */
+export const CAPTION_JSON_FORMAT = {
+  type: "json_schema",
+  json_schema: {
+    name: "caption",
+    schema: {
+      type: "object",
+      properties: { caption: { type: "string" }, mood: { type: "string" }, tags: { type: "array", items: { type: "string" } } },
+      required: ["caption", "mood", "tags"],
+    },
+  },
+} as const
+
+/* The grammar decides what is allowed, the prompt what the model means to say: this is the prompt's half. */
+export const CAPTION_JSON_PROMPT =
+  "Answer as JSON with the keys caption (the description, as asked above), mood (one or two words) and tags (an array of short strings)."
+
+/* The prompt for a mode and a length (`words` only matters for the length "words"); `json` adds the sentence that names the JSON keys. */
+export function captionPrompt(mode: CaptionMode, length: CaptionLength = "any", words: number = DEFAULT_WORDS, json = false): string {
+  const text = captionText(mode, length, words)
+  return json ? `${text} ${CAPTION_JSON_PROMPT}` : text
+}
+
+function captionText(mode: CaptionMode, length: CaptionLength, words: number): string {
   const count = clampWords(words)
   const named = length !== "any" && length !== "words" ? length : ""
   const counted = length === "words"

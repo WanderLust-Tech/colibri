@@ -208,6 +208,8 @@ const zhCN: Record<string, string> = {
   "caption.length.long": "长",
   "caption.length.very long": "很长",
   "caption.length.words": "按字数",
+  "caption.json": "JSON",
+  "caption.jsonHelp": "以 JSON 对象回答，包含描述、氛围和标签：模型必须遵守这一格式",
   "tools.cardLabel": "工具 {{name}}",
   "tools.state.running": "运行中",
   "tools.state.ok": "完成",

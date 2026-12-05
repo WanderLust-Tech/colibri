@@ -214,8 +214,9 @@ keep. It has no delete button: remove files from the folders. The browser, not t
 Pick `joycaption-beta-one-colibri` (install it with `coli model install joycaption-beta-one`; [joycaption.md](joycaption.md)) and a row appears above the message box: a
 **caption mode** (descriptive in a formal or casual tone, straightforward, a Stable Diffusion prompt, a MidJourney prompt, Danbooru tags) and a **length** (any, a named one
 from very short to very long, or a word count). Choosing a mode writes the prompt the model was trained on into the box; edit it if you like. Attach a picture with the
-picture button (or drop it on the box) and send. The model was trained on one picture a conversation: it reads up to 8 (each at the start of the message it came in), but with several it mixes them up, so start a new chat for the next picture. The row is there
-for JoyCaption and for presets of it, and for no other model; nothing about the request changes except the words, so the same prompts work from any client.
+picture button (or drop it on the box) and send. The **JSON** chip at the end of the row turns on structured answers: the reply is a JSON object with a `caption`, a `mood` and `tags`, which the
+model cannot break (the request carries the schema; it is off by default and the browser remembers it). The model was trained on one picture a conversation: it reads up to 8 (each at the start of the message it came in), but with several it mixes them up, so start a new chat for the next picture. The row is there
+for JoyCaption and for presets of it, and for no other model; without the JSON chip nothing about the request changes except the words, so the same prompts work from any client.
 
 ## Pages that are only there with a router
 

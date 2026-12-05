@@ -5,6 +5,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Dashboard: JSON captions
+
+The caption row for JoyCaption has a **JSON** chip: the answer is an object of `caption`, `mood` and `tags`, kept in that shape by the engine's grammar (the request carries the schema, thinking is off for it, the prompt names the keys).
+[docs/joycaption.md](docs/joycaption.md), [docs/fork-changes.md](docs/fork-changes.md) 2.58
+
 ### Build
 
 `make fuzz-rans`, `fuzz-glm53-worker` and `test-asan` stop at once, with a message, where the toolchain has no ASan/UBSan runtime (MSYS2's mingw gcc), instead of failing at the link after `test-asan` had run `make clean`.

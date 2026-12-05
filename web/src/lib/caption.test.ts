@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
 
-import { CAPTION_MODES, CAPTION_LENGTHS, DEFAULT_WORDS, MAX_WORDS, MIN_WORDS, captionPrompt, clampWords, isCaptionModel } from "./caption"
+import { CAPTION_JSON_FORMAT, CAPTION_JSON_PROMPT, CAPTION_MODES, CAPTION_LENGTHS, DEFAULT_WORDS, MAX_WORDS, MIN_WORDS, captionPrompt, clampWords, isCaptionModel } from "./caption"
 
 describe("which models get the picker", () => {
   it("is JoyCaption and the presets of it, whatever the case", () => {
@@ -58,5 +58,23 @@ describe("the prompts are the ones the model was trained on", () => {
     expect(clampWords("")).toBe(DEFAULT_WORDS)
     expect(clampWords(NaN)).toBe(DEFAULT_WORDS)
     expect(captionPrompt("formal", "words", 9999)).toContain(`within ${MAX_WORDS} words`)
+  })
+})
+
+describe("JSON mode", () => {
+  it("adds the sentence that names the keys, and only when asked", () => {
+    for (const mode of CAPTION_MODES) {
+      expect(captionPrompt(mode, "long", 30, true)).toBe(`${captionPrompt(mode, "long", 30)} ${CAPTION_JSON_PROMPT}`)
+      expect(captionPrompt(mode, "long", 30)).not.toContain("JSON")
+    }
+    expect(CAPTION_JSON_PROMPT).toMatch(/caption.*mood.*tags/)
+  })
+
+  it("is a schema in the engine's subset: every property required, strings and an array of strings", () => {
+    const schema = CAPTION_JSON_FORMAT.json_schema.schema
+    expect(CAPTION_JSON_FORMAT.type).toBe("json_schema")
+    expect(Object.keys(schema.properties)).toEqual(["caption", "mood", "tags"])
+    expect([...schema.required]).toEqual(Object.keys(schema.properties))
+    expect(schema.properties.tags).toEqual({ type: "array", items: { type: "string" } })
   })
 })

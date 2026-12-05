@@ -315,6 +315,8 @@ const de: Record<string, string> = {
   "caption.length.long": "Lang",
   "caption.length.very long": "Sehr lang",
   "caption.length.words": "Wortanzahl",
+  "caption.json": "JSON",
+  "caption.jsonHelp": "Als JSON-Objekt mit Beschreibung, Stimmung und Tags antworten: das Modell hält sich zwingend an diese Form",
   "tools.cardLabel": "Werkzeug {{name}}",
   "tools.state.running": "läuft",
   "tools.state.ok": "fertig",

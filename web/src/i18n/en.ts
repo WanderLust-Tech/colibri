@@ -746,6 +746,8 @@ const en: Record<string, string> = {
   "caption.length.long": "Long",
   "caption.length.very long": "Very long",
   "caption.length.words": "Word count",
+  "caption.json": "JSON",
+  "caption.jsonHelp": "Answer as a JSON object with a caption, a mood and tags: the model is held to that shape",
   "tools.cardLabel": "Tool {{name}}",
   "tools.state.running": "running",
   "tools.state.ok": "done",

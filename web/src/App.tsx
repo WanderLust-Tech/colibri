@@ -64,7 +64,7 @@ import PresetsPanel from "@/components/PresetsPanel"
 import VoicesPanel from "@/components/VoicesPanel"
 import VoiceControls from "@/components/VoiceControls"
 import CaptionModes from "@/components/CaptionModes"
-import { captionPrompt, clampWords, DEFAULT_WORDS, isCaptionModel, type CaptionLength, type CaptionMode } from "@/lib/caption"
+import { CAPTION_JSON_FORMAT, captionPrompt, clampWords, DEFAULT_WORDS, isCaptionModel, type CaptionLength, type CaptionMode } from "@/lib/caption"
 import { ToolTurn } from "@/components/ToolParts"
 import { ToolsAccess } from "@/components/ToolsAccess"
 import { useVoice } from "@/lib/useVoice"
@@ -191,9 +191,15 @@ export default function App() {
   const [captionMode, setCaptionMode] = useState<CaptionMode | null>(null)
   const [captionLength, setCaptionLength] = useState<CaptionLength>("any")
   const [captionWords, setCaptionWords] = useState(DEFAULT_WORDS)
-  const writeCaption = (mode: CaptionMode, length: CaptionLength, words: number) => {
+  /* JSON mode for a caption: the request carries a schema (caption, mood, tags) and the prompt names the keys. */
+  const [captionJson, setCaptionJson] = useState(() => stored(localStorage, "colibri.captionJson", "") === "1")
+  useEffect(() => {
+    try { localStorage.setItem("colibri.captionJson", captionJson ? "1" : "") } catch { /* restricted storage mode */ }
+  }, [captionJson])
+  const captionJsonActive = captionOn && captionJson
+  const writeCaption = (mode: CaptionMode, length: CaptionLength, words: number, json = captionJson) => {
     setCaptionMode(mode); setCaptionLength(length); setCaptionWords(words)
-    setDraft(captionPrompt(mode, length, words))
+    setDraft(captionPrompt(mode, length, words, json))
     draftRef.current?.focus()
     requestAnimationFrame(() => { if (draftRef.current) draftRef.current.scrollTop = 0 })   /* a long prompt shows from its start */
   }
@@ -416,9 +422,11 @@ export default function App() {
         messages: chatTurns(payload),
         temperature,
         maxTokens,
-        enableThinking: thinking,
+        /* The engine refuses a grammar with thinking on, so a JSON caption goes out with it off. */
+        enableThinking: captionJsonActive ? false : thinking,
         cacheSlot: supportsCacheSlots(health) ? cacheSlot : undefined,
         tools: toolsActive,
+        responseFormat: captionJsonActive ? CAPTION_JSON_FORMAT : undefined,
         signal: controller.signal,
         onTool: (event) => {
           usedTools = true
@@ -927,7 +935,8 @@ export default function App() {
             {music.mode && music.task === "edit" && <MusicEditBox caption={music.editCaption} lyrics={music.editLyrics} max={music.limits.maxLyricBytes}
               onCaption={music.setEditCaption} onLyrics={music.setEditLyrics} />}
             {music.mode && music.lyricsOpen && <MusicLyrics value={music.lyrics} max={music.limits.maxLyricBytes} onChange={music.setLyrics} />}
-            {captionOn && !music.mode && <CaptionModes mode={captionMode} length={captionLength} words={captionWords}
+            {captionOn && !music.mode && <CaptionModes mode={captionMode} length={captionLength} words={captionWords} json={captionJson}
+              onJson={json => { setCaptionJson(json); if (captionMode) writeCaption(captionMode, captionLength, captionWords, json) }}
               onMode={mode => writeCaption(mode, captionLength, captionWords)}
               onLength={length => captionMode ? writeCaption(captionMode, length, captionWords) : setCaptionLength(length)}
               onWords={words => captionMode ? writeCaption(captionMode, captionLength, clampWords(words)) : setCaptionWords(clampWords(words))} />}

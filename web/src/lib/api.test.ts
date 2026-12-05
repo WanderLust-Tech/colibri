@@ -61,7 +61,7 @@ describe("chat request extensions", () => {
     headers: { "content-type": "text/event-stream" },
   })
 
-  async function requestBody(cacheSlot?: number) {
+  async function requestBody(cacheSlot?: number, responseFormat?: object) {
     const fetchMock = vi.fn().mockResolvedValue(completedStream())
     vi.stubGlobal("fetch", fetchMock)
     await streamChat({
@@ -73,6 +73,7 @@ describe("chat request extensions", () => {
       maxTokens: 8,
       enableThinking: false,
       cacheSlot,
+      responseFormat,
       signal: new AbortController().signal,
       onDelta: () => undefined,
     })
@@ -85,6 +86,12 @@ describe("chat request extensions", () => {
 
   it("sends cache_slot zero when colibrì advertises KV slots", async () => {
     expect(await requestBody(0)).toMatchObject({ cache_slot: 0 })
+  })
+
+  it("sends response_format only when a grammar is asked for", async () => {
+    expect(await requestBody()).not.toHaveProperty("response_format")
+    const format = { type: "json_object" }
+    expect(await requestBody(undefined, format)).toMatchObject({ response_format: format })
   })
 })
 

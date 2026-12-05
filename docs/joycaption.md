@@ -27,7 +27,9 @@ coli router --model ~/colibri-models          # or coli serve / coli chat on the
 In the dashboard pick `joycaption-beta-one-colibri`, attach a picture and write what you want, or choose a **caption mode** from the row above the message box:
 descriptive (formal or casual), straightforward, Stable Diffusion prompt, MidJourney prompt or Danbooru tags, and a length (any, a named one, or a word count). The picker
 writes the prompt the model was trained on into the message box (below) and changes nothing else; you can edit it before sending. It appears for JoyCaption and for
-presets of it, and for no other model. Through the API it is an
+presets of it, and for no other model. A **JSON** chip at the end of the row (off by default, remembered by the browser) asks for the answer as an object of `caption`, `mood`
+and `tags`: it adds a sentence naming those keys to the prompt the picker writes, and sends the request with `response_format` set to that schema and thinking off (the engine refuses a grammar
+with thinking on), so what comes back is valid JSON of that shape ([json-mode.md](json-mode.md)). Through the API it is an
 ordinary chat request with an `image_url` part:
 
 ```

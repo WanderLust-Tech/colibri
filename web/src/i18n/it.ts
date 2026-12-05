@@ -460,6 +460,8 @@ const it: Record<string, string> = {
   "caption.length.long": "Lunga",
   "caption.length.very long": "Molto lunga",
   "caption.length.words": "Numero di parole",
+  "caption.json": "JSON",
+  "caption.jsonHelp": "Rispondi come oggetto JSON con didascalia, atmosfera e tag: il modello è vincolato a questa forma",
   "tools.cardLabel": "Strumento {{name}}",
   "tools.state.running": "in corso",
   "tools.state.ok": "fatto",
