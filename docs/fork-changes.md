@@ -50,7 +50,7 @@ the clone that serves port 8000):
 | `context_length` on the model card | `26af52c9` | yes | yes | yes (2026-11-10): `gemma4.exe` and `qwen36.exe` relinked, router restarted |
 | Z-Image-Turbo (text to picture) | `feat/zimage` | yes (`6a506de9`) | yes | yes (2026-11-18), 2.21 |
 | FLUX.2 klein 9B and 4B (text to picture and editing with reference pictures) | local main (2026-12-03) | yes (`0174bb79`) | yes | yes (2026-12-03: text to picture, then editing); both models uninstalled the same day (the user found the pictures mundane), the code stays, 2.45 |
-| Z-Image's VAE mid attention on the chain (`zvv_attn`, `chain_attnf.comp` bidirectional mode; warm 1024 decode 2.16 s to 1.11 s) | local `main` (2026-12-04) | no | no | no, 2.55 |
+| Z-Image's VAE mid attention on the chain (`zvv_attn`, `chain_attnf.comp` bidirectional mode; warm 1024 decode 2.16 s to 1.11 s) | `main` (2026-12-04) | yes (`a56c6e45`) | yes | yes (2026-12-04: `vk_chain.o` and `zimage.exe` rebuilt in the live clone, backups `*.prev-vaeattn`, router restarted; through the router a warm 1024 render 9.5 s, decode 1.28 s), 2.55 |
 | Qwen-Image's vision tower and VAE encoder on the chain (`qvt_run`, `qve_encode`, `chain_vae.comp` mode 2; warm edit 14.9 s to 7.1 s) | `main` (2026-12-04) | yes (`307c96f8`) | yes | yes (2026-12-04: `qwenimage.exe` rebuilt, backup `qwenimage.exe.prev-vae`, router restarted; a warm 768 edit 7.2 s through the router), 2.54 |
 | Qwen-Image's text encoder on the chain (`qte_run`, 6.4 s to 0.23 s for an edit's prompt) | `main` (2026-12-04) | yes (`15f2fb28`) | yes | yes (2026-12-04), 2.53 |
 | Qwen-Image's prompt prefix on the chain (`qic_prefix_run`, an edit's prefix 8.5-10.9 s to 1.1 s) | `main` (2026-12-04) | yes (`1529ccca`) | yes | yes (2026-12-04), 2.52 |
@@ -915,7 +915,7 @@ Responses API to chat completions, which is all Codex speaks; the fork's `coli l
   decoder caught (the shift, a mid resnet, the mid attention, a shortcut, the SiLU of the last norm, a bias, an up block's resnets, the upsample, the groups, the shortcut's bias,
   the channel order).
 
-### 2.55 Z-Image's VAE mid attention on the chain (`main`, 2026-12-04; local, not pushed, not deployed)
+### 2.55 Z-Image's VAE mid attention on the chain (`main`, 2026-12-04; pushed (fork `a56c6e45`) and deployed 2026-12-04)
 
 - **`chain_attnf.comp` bidirectional mode** (`win = -1` in `vkc_attn_w`'s push constants: every row sees the positions 0..`pos_base`, `pos_base + 1` keys, in place of 0..`pos_base + s`) and `vkc_attn_w`'s handling of it:
   taken only by chain_attnf (position-major float32 K and V, head dim 256 or 512, from `COLI_VK_ATTN_F` rows), else 0 with nothing recorded; a slice of rows keeps `pos_base` (the causal slices add their first row).
