@@ -5,6 +5,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### `coli run --tools`
+
+One question to a running router, answered with its own tools: the answer alone on stdout, the trace on stderr, so it can be piped or kept (`coli run --tools "what changed in the last commit?" > answer.txt`). Groups as in chat (`--tools web,git`); no terminal means a tool that changes files is declined.
+[docs/builtin-tools.md](docs/builtin-tools.md), [docs/fork-changes.md](docs/fork-changes.md) 2.62
+
 ### `coli chat --tools`
 
 The terminal chat can use the router's own tools (fetch web pages, read files and git repositories, change files after you say yes): `coli chat --tools` offers every tool that is on, `--tools web,git` only those groups. The router runs the loop; each call is

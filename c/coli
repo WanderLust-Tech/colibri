@@ -1882,7 +1882,28 @@ def cmd_tune(a):
               f"{100*a.min_gain:.1f}% gain and safety gates")
     print(f"  profile: {path}\n")
 
+def run_tools(a):
+    """`coli run --tools`: one question to a router, answered with the router's own tools (router_tools_cli.py, docs/builtin-tools.md). Unlike the other `coli run`s it
+    starts no engine: it asks a running router (--attach, else the one on this PC). The answer is the only thing on stdout; each tool call, the questions and the
+    model's words before a tool go to stderr, so the output can be piped or kept. The prompt is the words after the options, or what is piped in."""
+    import contextlib, router_tools_cli as rt, mcp_cli
+    spec,said=rt.split_spec(a.tools)             # `--tools "what changed?"`: the question was taken as the value
+    prompt=" ".join([said]+list(a.prompt or [])).strip()
+    if not prompt and not sys.stdin.isatty():
+        prompt=sys.stdin.read().strip()
+    if not prompt: sys.exit('usage: coli run --tools [GROUPS] "your question"   (or pipe it in)')
+    base=getattr(a,"attach",None) or "http://127.0.0.1:8000"
+    key=getattr(a,"api_key",None)
+    models=server_models(base,key,timeout=5)
+    if not models: sys.exit(f"{C.yel}no router answers at {base}:{C.r} start one (coli router), or point --attach at it")
+    mid=server_pick(models, a.model)["id"]
+    with contextlib.redirect_stdout(sys.stderr):
+        session=rt.open_session(spec, mcp_cli.http_api(base,key), C, hint=False)
+    if session is None: sys.exit(1)               # what was wrong has been said
+    sys.exit(rt.run(base, key, mid, prompt, session["value"], max_tokens=ngen_for(a,interactive=True), think=a.think, C=C))
+
 def cmd_run(a):
+    if getattr(a,"tools",None): return run_tools(a)
     need_model(a.model)
     family=resolve_model(a.model).descriptor
     arch=family.id
@@ -5053,6 +5074,11 @@ def main():
                     help="minimum fractional throughput gain required to accept a candidate")
     pt.add_argument("--profile-dir",default=None,help=argparse.SUPPRESS)
     pr=sub.add_parser("run", parents=[common]);  pr.add_argument("prompt", nargs="*")
+    pr.add_argument("--tools", nargs="?", const="*", default=None, metavar="GROUPS",
+                    help="answer with the router's own tools (fetch web pages, read files and git repositories; docs/builtin-tools.md): all that are on, or the named groups or tools "
+                         "(--tools web,git). Asks a running router (--attach, else the one on this PC) instead of starting an engine; the answer is on stdout, the trace on stderr")
+    pr.add_argument("--attach", default=None, metavar="URL", help="with --tools: the router to ask (default http://127.0.0.1:8000)")
+    pr.add_argument("--api-key", default=os.environ.get("COLI_API_KEY"), help="with --tools: the router's key (COLI_API_KEY)")
     # Image models: what to draw and where to put it. Ignored by text models.
     image_flags=(("--size",dict(default=None,help="image size WxH (image models; default: the engine's)")),
                  ("--steps",dict(type=int,default=None,help="denoising steps (image models)")),

@@ -166,6 +166,11 @@ were caught. The dashboard's section: 23 tests of the library, the requests and 
 
 ## The clients
 
+- **`coli run --tools`** (2026-12-05): one question, for scripts. It starts no engine: it asks a running router (`--attach URL`, else the one on this PC; `--api-key` or `COLI_API_KEY`), which runs the tools, and `--model NAME` picks the model
+  as in `coli chat`. **The answer is the only thing on stdout**; each call, the questions and what the model said before a tool go to stderr, so `coli run --tools "what changed in the last commit of C:/work/project?" > answer.txt` holds the answer alone
+  (written when the turn ends, since only then is it known which text was the last). The question is the words after the options, or what is piped in. Groups are named as in chat (`--tools web,git`, or `--tools=web,git`); because the option takes an optional value, a value that is not made of
+  tool and group names is read as the start of the question (`--tools "what changed?"` works), while a lowercase comma list with a typo in it is refused. Exit code 0 answered, 1 refused, unreachable, nothing on or no words, 130 stopped. A tool that changes something asks only where
+  there is a terminal (stdin and stderr both), otherwise the answer is no.
 - **`coli chat --tools`** (2026-12-05): the terminal chat sends `colibri_tools` and the router runs the loop (the third way above), so nothing runs on the machine you type at. `--tools` offers every tool that is on, `--tools web,git`
   only those groups or tools (a name that is not a tool or group is refused, one that is off at the router is said and dropped). Each call is shown (`⚙ files_read {...}  (read-only)`, then `✓ 1422 chars` and the first line of the result), the text of the
   model before a tool is shown as it arrives, and a tool that changes something prints what it will do and asks: `y`, `N` (the default), `a` for always in this conversation; **with no terminal to ask, or on Ctrl-C or end of input, the answer is no**. The answer goes to

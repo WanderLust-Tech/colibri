@@ -103,6 +103,8 @@ class ScriptedRouter:
                     event(event="approval_answered", id="ap1", tool="files_write", allowed=allowed)
                     event(event="tool_result", name="files_write", ok=allowed, chars=8, text="written" if allowed else "declined by the person")
                     text("Done." if allowed else "It was declined.")
+                elif "silent" in user:
+                    pass                                    # a stream with no words in it
                 else:
                     text("plain answer")
                 send({"choices": [], "usage": {"completion_tokens": 7}})
