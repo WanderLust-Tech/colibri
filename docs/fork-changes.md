@@ -926,6 +926,8 @@ Responses API to chat completions, which is all Codex speaks; the fork's `coli l
   Only 2, 4 and 8 are valid: the shader stages x as `64 / XPL` lanes a row in `XPL / 8` groups, XPL = 4 TT, so 1 stages nothing and 3, 5, 6, 7 stage part of each row. **A wrong GEMM that runs in less time**: TT=3 timed 0.60 s a step (30% faster)
   and drew garbage (every pixel different); found because the pictures were compared. `test_vk_chain` now runs the int8 and int4 GEMMs at 2 and 8 tiles, over partial blocks, and at the values that must be ignored (1, 3, 5, 6, 7, 9, -1); it failed on 1 before the
   valid set was cut to 2, 4, 8.
+- **The chat engines, measured and left at 4 tiles** (2026-12-05; `COLI_VK_CHAIN_GEMM_TT` on a throwaway `coli serve`, 6-7k-token prompts, max_tokens 1): Gemma 4 E2B 2.51 s at the default and at 2 tiles; the 26B-A4B 4.54-4.66 s at the default, 4.60-4.74 at 2 and 4.63-4.76 at 8 (1-2% slower);
+  Qwen3-Coder-30B 1.07 s at the default, at 2 and at 8 once the order of the runs is interleaved (the first measurement's 7-10% was the cold start of whichever setting ran first). So the tile is not what limits their prompts; only the diffusion engines ask for 2.
 - **Not done**: a register-blocked GEMM (two output tiles a subgroup, so each A tile loaded from shared memory feeds twice the multiplies; 256 outputs a workgroup) is the next step if this is worth more: five shared-memory tile loads a four
   multiplies is where the kernel sits now. A `MAXQ=1` variant for 32-wide subgroups (no registers held for a second tile) made no difference, the compiler already dropped them.
 
