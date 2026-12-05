@@ -3,9 +3,11 @@
 The workers here are tests/router_fake_worker.py, real processes that answer like `coli serve` without a model, so
 what is checked is the router's own behaviour: routing, loading on demand, eviction, the one-model-at-a-time gate, the
 guards, streaming, and what happens when a worker fails or a client leaves."""
+import atexit
 import http.client
 import json
 import os
+import shutil
 import socket
 import sys
 import tempfile
@@ -22,10 +24,15 @@ import router  # noqa: E402
 
 FAKE = str(Path(__file__).resolve().parent / "router_fake_worker.py")
 GB = 1 << 30
+# The folder every fake model points at. It is empty and private: the system temp folder was used before, and /v1/models/installed looks inside a model's
+# folder (model_info.inspect, one level of sub-folders) the first time it is asked, so on a machine with a large temp folder that first answer took over a
+# second, and a test that asked while a request was running saw the worker already stopped (test_a_model_that_is_answering_goes_when_it_has_finished).
+FAKE_MODEL_DIR = tempfile.mkdtemp(prefix="coli-router-fake-model-")
+atexit.register(shutil.rmtree, FAKE_MODEL_DIR, True)
 
 
 def entry(name, modality="text", size=1 * GB, reason=None):
-    return {"key": "k" + name.replace("-", "")[:8], "path": tempfile.gettempdir(), "id": f"{name}-colibri",
+    return {"key": "k" + name.replace("-", "")[:8], "path": FAKE_MODEL_DIR, "id": f"{name}-colibri",
             "name": name, "family": "fake", "modality": modality, "size_bytes": size, "verified": True,
             "current": False, "switchable": reason is None, "reason": reason}
 
