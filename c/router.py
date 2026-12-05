@@ -48,6 +48,7 @@ import mcp_registry as mcp_registry_mod
 import builtin_tools
 import tools_loop
 import tools_policy as tools_policy_mod
+import api_keys as api_keys_mod
 import presets as presets_mod
 import voices as voices_mod
 import web_headers
@@ -93,6 +94,26 @@ PRESET_FILE_LOCK = threading.Lock()      # one change to the presets file at a t
 COMPUTE_PATHS = ("/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/systemone",
                  "/v1/images/generations", "/v1/images/edits", "/v1/audio/music", "/v1/audio/transcriptions",
                  "/v1/audio/speech", "/v1/audio/alignments", "/v1/embeddings", "/v1/rerank", "/v2/rerank")
+
+# What a key made with `coli key add` (api_keys.py) may reach: running models and its built-in tools, nothing that manages the router. Everything
+# not named here is refused for it (403), so a route added later is closed to those keys until it is listed.
+SCOPED_GET = ("/v1/models", "/v1/tools", "/v1/audio/voices")
+MANAGEMENT_MODELS = ("settings", "installed", "catalog", "installs")          # under /v1/models/, but the router's own business
+MANAGEMENT_TOOLS = ("policy", "pending")                                       # under /v1/tools/: a person's actions
+
+
+def scoped_allows(method, path):
+    if method == "GET":
+        if path in SCOPED_GET:
+            return True
+        if path.startswith("/v1/models/"):
+            return path[len("/v1/models/"):].split("/")[0] not in MANAGEMENT_MODELS      # one model's own object
+        return False
+    if method == "POST":
+        if path in COMPUTE_PATHS or path == "/v1/responses":
+            return True
+        return path.startswith("/v1/tools/") and path[len("/v1/tools/"):] not in MANAGEMENT_TOOLS
+    return False
 
 # Who goes first in the queue. A render (a picture, a song) takes minutes to an hour and a chat takes seconds, so a chat
 # that arrives while renders are waiting goes ahead of them. Nothing is interrupted: a request that is already
@@ -1770,16 +1791,33 @@ class RouterHandler(BaseHTTPRequestHandler):
                                 "--allowed-host '*' to accept any host when the bind is already public."
                            % (name or "(empty)", name or "<host>"), "forbidden")
 
+    scoped = None                               # the api_keys.Entry of a request made with a key of its own, else None (the router's key, or no key)
+
     def _authed(self):
+        self.scoped = None
         key = self.server.api_key
         if not key:
             return True
-        return (hmac.compare_digest(self.headers.get("Authorization", ""), f"Bearer {key}")
-                or hmac.compare_digest(self.headers.get("x-api-key", ""), key))
+        if (hmac.compare_digest(self.headers.get("Authorization", ""), f"Bearer {key}")
+                or hmac.compare_digest(self.headers.get("x-api-key", ""), key)):
+            return True
+        presented = self.headers.get("Authorization", "")
+        presented = presented[7:] if presented[:7].lower() == "bearer " else self.headers.get("x-api-key", "")
+        entry = api_keys_mod.find(presented.strip())
+        if entry is None:
+            return False
+        self.scoped = entry
+        return True
 
     def _require_auth(self):
         if not self._authed():
             raise ApiError(401, "Invalid or missing API key.", "invalid_api_key", None, "authentication_error")
+
+    def _scope_gate(self, method, path):
+        """After the key is accepted: a key of its own gets only what `scoped_allows` names."""
+        if self.scoped is not None and not scoped_allows(method, path):
+            raise ApiError(403, f"The key `{self.scoped.name}` may run models and use its built-in tools ({', '.join(self.scoped.tools) or 'none'}), "
+                                "and nothing that manages the router. Use the router's own key for this.", "forbidden")
 
     def end_headers(self):
         for name, value in web_headers.BASELINE:
@@ -1897,7 +1935,8 @@ class RouterHandler(BaseHTTPRequestHandler):
                          else {"seq": 0, "turns": []})
                 if path == "/metrics":
                     self._require_auth()
-                elif not self._authed():
+                    self._scope_gate("GET", path)
+                elif not self._authed() or self.scoped is not None:
                     return self.send_json(200, empty)
                 worker = self.server.pool.most_recent()
                 if worker is None:
@@ -1908,6 +1947,7 @@ class RouterHandler(BaseHTTPRequestHandler):
             if self.serve_static(path):
                 return
             self._require_auth()
+            self._scope_gate("GET", path)
             if path == "/v1/models":
                 return self.send_json(200, self.models_list())
             if path == "/v1/models/settings":
@@ -1926,6 +1966,8 @@ class RouterHandler(BaseHTTPRequestHandler):
                 return self.send_json(200, self.mcp_servers_list())
             if path == "/v1/tools":
                 return self.send_json(200, self.tools_list())
+            if path == "/v1/keys":
+                return self.send_json(200, self.keys_list())
             if path == "/v1/tools/pending":
                 return self.send_json(200, {"object": "list", "data": self.server.pending.listing()})
             if path == "/v1/audio/voices":
@@ -1960,6 +2002,9 @@ class RouterHandler(BaseHTTPRequestHandler):
             self._check_fetch_site()
             self._require_auth()
             path = urlsplit(self.path).path
+            self._scope_gate("POST", path)
+            if self.scoped is not None:
+                seen["key"] = self.scoped.name         # the request log says which key asked (never the key)
             if path == "/v1/models/switch":
                 return self.switch()
             if path == "/v1/models/unload":
@@ -1980,6 +2025,10 @@ class RouterHandler(BaseHTTPRequestHandler):
                 return self.mcp_server_save()
             if path == "/v1/mcp/servers/delete":
                 return self.mcp_server_delete()
+            if path == "/v1/keys":
+                return self.key_create()
+            if path == "/v1/keys/delete":
+                return self.key_delete()
             if path == "/v1/tools/pending":
                 return self.tool_answer()
             if path == "/v1/tools/policy":
@@ -2750,9 +2799,10 @@ class RouterHandler(BaseHTTPRequestHandler):
     # ---- the built-in tools (builtin_tools.py, tools_policy.py, tools_loop.py; docs/builtin-tools.md)
     def tools_policy(self):
         try:
-            return tools_policy_mod.load()
+            policy = tools_policy_mod.load()
         except tools_policy_mod.PolicyError as error:
             raise ApiError(500, f"The tools policy file is not valid: {error}", "tools_policy_error")
+        return api_keys_mod.restrict(policy, self.scoped) if self.scoped is not None else policy
 
     def tools_list(self):
         """GET /v1/tools: the built-in tools in the OpenAI function shape, which of them are on, and the policy that decides it.
@@ -2762,6 +2812,9 @@ class RouterHandler(BaseHTTPRequestHandler):
             policy, problem = tools_policy_mod.load(file), None
         except tools_policy_mod.PolicyError as error:
             policy, problem = tools_policy_mod.Policy(), str(error)
+        if self.scoped is not None:       # a key of its own sees what it may use, not where the folders are
+            return {"object": "list", "path": None, "problem": None, "policy": {"key": self.scoped.name, "tools": list(self.scoped.tools)},
+                    "data": builtin_tools.listing(api_keys_mod.restrict(policy, self.scoped))}
         return {"object": "list", "path": file, "problem": problem, "policy": policy.summary(), "data": builtin_tools.listing(policy)}
 
     def tool_call(self, path):
@@ -2822,6 +2875,45 @@ class RouterHandler(BaseHTTPRequestHandler):
         if not self.server.pending.answer(id_, allow, body.get("always") is True):
             raise ApiError(404, "No call is waiting under that id (answered already, or it timed out).", "approval_not_found", "id")
         self.send_json(200, {"status": "answered", "id": id_, "allow": allow})
+
+    # ---- keys of their own (api_keys.py; docs/builtin-tools.md "Keys of their own"): only the router's own key reaches these
+    def keys_list(self):
+        """GET /v1/keys: the extra keys by name and what each may use (never the keys), and the groups a key can be given."""
+        try:
+            entries, problem = api_keys_mod.load(), None
+        except (api_keys_mod.KeysError, OSError) as error:
+            entries, problem = [], str(error)
+        return {"object": "list", "path": api_keys_mod.path(), "problem": problem, "groups": list(api_keys_mod.GROUPS),
+                "data": [e.public() for e in entries]}
+
+    def key_create(self):
+        """POST /v1/keys: {"name", "tools": ["web", "git", ...]} makes a key. The key is in this answer and nowhere else: it is not kept."""
+        body = self.management_json("/v1/keys")
+        try:
+            token, entry = api_keys_mod.add(body.get("name"), body.get("tools", []))
+        except api_keys_mod.KeysError as error:
+            text = str(error)
+            raise ApiError(400, text, "invalid_request_error", "name" if text.startswith("the name") or "called" in text else "tools")
+        except OSError as error:
+            raise ApiError(500, f"The key file could not be written: {error}", "keys_error")
+        self._seen.update(path="/v1/keys", tool="key:add", target=entry.name, ok=True)
+        self.send_json(200, {"status": "created", "key": token, "name": entry.name, "tools": entry.tools,
+                             "note": "This is the only time the key is shown; it is not kept."})
+
+    def key_delete(self):
+        """POST /v1/keys/delete: {"name"}."""
+        body = self.management_json("/v1/keys/delete")
+        name = body.get("name")
+        if not isinstance(name, str) or not name:
+            raise ApiError(400, "`name` must be the name of a key.", "invalid_request_error", "name")
+        try:
+            gone = api_keys_mod.remove(name)
+        except (api_keys_mod.KeysError, OSError) as error:
+            raise ApiError(500, f"The key file could not be changed: {error}", "keys_error")
+        if not gone:
+            raise ApiError(404, f"No key is called {name}.", "key_not_found", "name")
+        self._seen.update(path="/v1/keys/delete", tool="key:remove", target=name, ok=True)
+        self.send_json(200, {"status": "removed", "name": name})
 
     def tools_chat(self, data, seen):
         """POST /v1/chat/completions with `colibri_tools`: the router asks the model, runs its tool calls and answers (tools_loop.py)."""

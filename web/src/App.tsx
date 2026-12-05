@@ -67,6 +67,7 @@ import CaptionModes from "@/components/CaptionModes"
 import { CAPTION_JSON_FORMAT, captionPrompt, clampWords, DEFAULT_WORDS, isCaptionModel, type CaptionLength, type CaptionMode } from "@/lib/caption"
 import { ToolTurn } from "@/components/ToolParts"
 import { ToolsAccess } from "@/components/ToolsAccess"
+import { ApiKeys } from "@/components/ApiKeys"
 import { useVoice } from "@/lib/useVoice"
 import { pickVoiceModels } from "@/lib/voice"
 import LibraryPanel from "@/components/LibraryPanel"
@@ -882,7 +883,7 @@ export default function App() {
             <ModelSwitcher baseUrl={baseUrl} apiKey={apiKey} connected={connected} busy={loading} onSwitched={() => void connect()} />
             {inferenceControls}
           </section>}
-          {activePage === "system" && <section className="settings-card">{runtimeControls}{metrics}<ToolsAccess baseUrl={baseUrl} apiKey={apiKey} listing={toolsListing} onListing={setToolsListing} /></section>}
+          {activePage === "system" && <section className="settings-card">{runtimeControls}{metrics}<ToolsAccess baseUrl={baseUrl} apiKey={apiKey} listing={toolsListing} onListing={setToolsListing} /><ApiKeys baseUrl={baseUrl} apiKey={apiKey} /></section>}
         </div>
       </section> : view === "brain" ? <BrainWorkspace baseUrl={baseUrl} apiKey={apiKey} connected={connected} />
       : view === "compare" ? <Compare baseUrl={baseUrl} apiKey={apiKey} connected={connected} models={chatModelInfos} settings={{ temperature, maxTokens, thinking }} />

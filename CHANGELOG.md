@@ -5,6 +5,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Keys of their own for the router
+
+`coli key add NAME --tools web,git` (or the dashboard's Settings, System, or `POST /v1/keys`) makes an API key that runs models and uses only the built-in tool groups it was given: no policy, approvals,
+models, settings, request log or other management, and never the write tools. The key is shown once; the router keeps its hash. The router's own key is unchanged.
+[docs/builtin-tools.md](docs/builtin-tools.md), [docs/fork-changes.md](docs/fork-changes.md) 2.59
+
 ### Dashboard: JSON captions
 
 The caption row for JoyCaption has a **JSON** chip: the answer is an object of `caption`, `mood` and `tags`, kept in that shape by the engine's grammar (the request carries the schema, thinking is off for it, the prompt names the keys).

@@ -50,6 +50,7 @@ the clone that serves port 8000):
 | `context_length` on the model card | `26af52c9` | yes | yes | yes (2026-11-10): `gemma4.exe` and `qwen36.exe` relinked, router restarted |
 | Z-Image-Turbo (text to picture) | `feat/zimage` | yes (`6a506de9`) | yes | yes (2026-11-18), 2.21 |
 | FLUX.2 klein 9B and 4B (text to picture and editing with reference pictures) | local main (2026-12-03) | yes (`0174bb79`) | yes | yes (2026-12-03: text to picture, then editing); both models uninstalled the same day (the user found the pictures mundane), the code stays, 2.45 |
+| Keys of their own for the router (`coli key`, `api_keys.py`, the dashboard's API keys section; each runs models and uses only the tool groups it was given) | local `main` (2026-12-05) | no | no | no, 2.59 |
 | The dashboard's JSON chip for JoyCaption captions (`caption.ts`, `CaptionModes`, `streamChat`'s `responseFormat`) | `main` (2026-12-05) | yes (`688e6969`) | yes | yes (2026-12-05): `web/dist` rebuilt in the live clone (backup `dist.prev-json`), 2.58 |
 | The register-blocked int8 GEMM (`chain_gemm.comp` QO = 2, `COLI_VK_CHAIN_GEMM_QO`; Z-Image step 0.77 to 0.68 s, Qwen-Image denoise 6.8 to 5.8 s) | `main` (2026-12-05) | yes (`b9accc9d`) | yes | yes (2026-12-05): `zimage.exe`, `qwenimage.exe`, `qwen36.exe`, `gemma4.exe` rebuilt (backups `.prev-qo`), router restarted, 2.57 |
 | Diffusion steps: the int8 GEMM at two token tiles (`vkc_gemm_tt`, `COLI_VK_CHAIN_GEMM_TT`), the chain profile printed; Z-Image step 0.86 to 0.77 s | `main` (2026-12-04) | yes (`d4e610b4`) | yes | yes (2026-12-04: `vk_chain.o`, `zimage.exe`, `qwenimage.exe` rebuilt in the live clone, backups `*.prev-tt`, router restarted; through the router a warm Z-Image render 8.6 s, Qwen-Image 8.3 s, an edit's denoise 3.76 s), 2.56 |
@@ -917,6 +918,20 @@ Responses API to chat completions, which is all Codex speaks; the fork's `coli l
 - **Held**: the tiny oracle's VAE stage on the card agrees with diffusers to 7e-7 (the CPU: 8e-7), the 12 serve tests pass with and without a card, 11 mutations of the device
   decoder caught (the shift, a mid resnet, the mid attention, a shortcut, the SiLU of the last norm, a bias, an up block's resnets, the upsample, the groups, the shortcut's bias,
   the channel order).
+
+### 2.59 Keys of their own for the router (`main`, 2026-12-05; local, not pushed, not deployed)
+
+- **`c/api_keys.py`**: `api-keys.json` (setup folder, `COLI_API_KEYS`): name, SHA-256 of the key, tools. `add` (a `coli-` key of 256 random bits, shown once), `remove`, `find` (every hash compared with `hmac.compare_digest`),
+  `check_tools` (group names `web`, `files`, `git` and read-only tool names; **`write` and its four tools are refused**), `restrict(policy, entry)` (the policy with every tool the key may not use added to `disabled`, so the listing, a direct
+  call and `colibri_tools` need no check of their own). Read each request, cached by modification time, size and file id; a file that is not valid matches no key and is reported.
+- **`router.py`**: `_authed` knows the router's key and a key of its own (`self.scoped`); `scoped_allows(method, path)` is the whole of what a key of its own reaches (the compute routes, `/v1/responses`, `GET /v1/models` and a model's own object,
+  `GET /v1/audio/voices`, `GET /v1/tools`, `POST /v1/tools/NAME` except `policy` and `pending`), everything else a 403 by default; `/profile` and `/experts` answer it the empty shape. `tools_policy()` and `tools_list` narrow the policy for it
+  (the listing shows what it may use, not where the folders are). `GET /v1/keys`, `POST /v1/keys`, `POST /v1/keys/delete` (the router's own key only); the request log gets `key` for a request made with one. `tools_loop` says "or the API key in use is not given them" when nothing is on.
+- **`coli key`** (`keys_cli.py`): `add NAME [--tools web,git]`, `list`, `remove NAME`; the file directly on the router's PC, the API with `--host`.
+- **The dashboard** (`ApiKeys.tsx`, `lib/keys.ts`, Settings, System): the keys with what each may use, a form (name, Web / Files / Git), the key shown once with Copy, Remove behind a question; six languages; hidden for a router without keys and for a page that holds a key of its own.
+- **Held**: 16, 22 and 9 tests (Python), 23 web tests, a browser run (`keys_ui.py`); 15 of 15 mutants of the scope rules caught. The first mutation pass left the telemetry rule alive: with no model loaded the router
+  answers the empty shape to everyone, so the test now loads a model first (the fake worker's `/profile` says `seq` 7).
+- **Not done**: folders, rate limits or a model list per key; a scope for the management routes (a key of its own is never an administrator); tool scopes for the extension's own loop (it uses `GET /v1/tools` with whatever key it holds, and now sees only what that key may use).
 
 ### 2.58 The dashboard's JSON chip for captions (`main`, 2026-12-05; pushed (fork `688e6969`) and deployed: `web/dist` rebuilt in the live clone, backup `web/dist.prev-json`, no router restart needed)
 

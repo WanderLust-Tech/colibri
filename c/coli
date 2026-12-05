@@ -2451,6 +2451,13 @@ def cmd_tools(a):
     loopback=(getattr(a,"host",None) or "127.0.0.1") in ("127.0.0.1","localhost","::1")
     return mcp_cli.run(a,lambda method,path,body=None:_api_call(a,method,path,body,timeout=20),C,local_ok=loopback)
 
+def cmd_key(a):
+    """`coli key`: API keys of their own, limited to some of the router's built-in tools (keys_cli.py, docs/builtin-tools.md)."""
+    banner("key")
+    import keys_cli
+    loopback=(getattr(a,"host",None) or "127.0.0.1") in ("127.0.0.1","localhost","::1")
+    return keys_cli.run(a,lambda method,path,body=None:_api_call(a,method,path,body,timeout=20),C,local_ok=loopback)
+
 def kv_resume_notice(model_dir):
     """SERVE mode silently resumes .coli_kv from disk (glm.c kv_disk_load): a chat
     started today continues a conversation from days ago, with `first=0` so the
@@ -5196,6 +5203,12 @@ def main():
     ptools.add_argument("--on-demand",action="store_true",help="add: do not list the server's tools to the model; it searches them (tools_search) and runs the one it needs (tools_call)")
     ptools.add_argument("--host",default="127.0.0.1"); ptools.add_argument("--port",type=int,default=None)
     ptools.add_argument("--api-key",default=os.environ.get("COLI_API_KEY"))
+    pkey=sub.add_parser("key",help="API keys of their own, each limited to some of the router's built-in tools (list, add, remove: docs/builtin-tools.md, \"Keys of their own\")")
+    pkey.add_argument("action",nargs="?",default="list",choices=("list","add","remove"))
+    pkey.add_argument("name",nargs="?",default=None,metavar="NAME")
+    pkey.add_argument("--tools",default="",metavar="GROUP[,GROUP...]",help="add: what the key may use besides running models: web, files, git, or single read-only tools (never write)")
+    pkey.add_argument("--host",default="127.0.0.1"); pkey.add_argument("--port",type=int,default=None)
+    pkey.add_argument("--api-key",default=os.environ.get("COLI_API_KEY"))
     pemb=sub.add_parser("embed",help="turn text into vectors with the server's embedding model; two or more texts also show how alike they are")
     pemb.add_argument("texts",nargs="*",metavar="TEXT",help="the texts (- reads lines from standard input)")
     pemb.add_argument("--file",default=None,metavar="FILE",help="more texts, one a line (- for standard input)")
@@ -5385,7 +5398,7 @@ def main():
     handler={"build":cmd_build,"info":cmd_info,"plan":cmd_plan,"mirror":cmd_mirror,
              "doctor":cmd_doctor,"tune":cmd_tune,
              "run":cmd_run,"music":cmd_music,"chat":cmd_chat,"serve":cmd_serve,"stop":cmd_stop,"bench":cmd_bench,
-             "convert":cmd_convert,"web":cmd_web,"router":cmd_router,"ps":cmd_ps,"launch":cmd_launch,"preset":cmd_preset,"model":cmd_model,"tools":cmd_tools,"embed":cmd_embed,"rerank":cmd_rerank,"transcribe":cmd_transcribe,"speak":cmd_speak,"voice":cmd_voice,"talk":cmd_talk,"align":cmd_align,"settings":cmd_settings}.get(a.cmd)
+             "convert":cmd_convert,"web":cmd_web,"router":cmd_router,"ps":cmd_ps,"launch":cmd_launch,"preset":cmd_preset,"model":cmd_model,"tools":cmd_tools,"key":cmd_key,"embed":cmd_embed,"rerank":cmd_rerank,"transcribe":cmd_transcribe,"speak":cmd_speak,"voice":cmd_voice,"talk":cmd_talk,"align":cmd_align,"settings":cmd_settings}.get(a.cmd)
     if a.cmd in ("setup","start","status","logs"):
         import setup_flow
         flow={"setup":setup_flow.cmd_setup,"start":setup_flow.cmd_start,

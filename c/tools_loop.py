@@ -335,7 +335,7 @@ def check_request(body, policy):
         raise LoopError(400, "invalid_request_error", str(error), "colibri_tools")
     if not box.tools:
         raise LoopError(409, "tools_not_enabled", "No built-in tool is on for what was asked. On the router's PC: `coli tools allow FOLDER` (files and git), "
-                                                  "`coli tools web on`, or `coli tools allow FOLDER --write`.", "colibri_tools")
+                                                  "`coli tools web on`, or `coli tools allow FOLDER --write`; or the API key in use is not given them (`coli key list`).", "colibri_tools")
     return box
 
 

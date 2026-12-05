@@ -218,6 +218,10 @@ picture button (or drop it on the box) and send. The **JSON** chip at the end of
 model cannot break (the request carries the schema; it is off by default and the browser remembers it). The model was trained on one picture a conversation: it reads up to 8 (each at the start of the message it came in), but with several it mixes them up, so start a new chat for the next picture. The row is there
 for JoyCaption and for presets of it, and for no other model; without the JSON chip nothing about the request changes except the words, so the same prompts work from any client.
 
+## Give a laptop or a script a key of its own
+
+Settings, System, **API keys of their own** (only with a router, and only when the dashboard holds the router's own key). Type a name for what will use it, tick what it may use besides running models (**Web** fetches public pages; **Files** and **Git** read the folders allowed under Tools access), and press **Make key**. The key appears once, in a box with a **Copy** button: the router keeps only a hash of it, so it cannot be shown again. The machine sends it like the router's own key (`Authorization: Bearer KEY`). Such a key cannot change the router's settings, models, tools policy or approvals, cannot read the request log, and is never given the tools that change files. **Remove** (after a question) makes it stop working at once. The same from a terminal: `coli key add NAME --tools web,git`, `coli key`, `coli key remove NAME` ([builtin-tools.md](builtin-tools.md), "Keys of their own").
+
 ## Pages that are only there with a router
 
 Settings shows Presets, Voices, Requests and Log only when the server is a `coli router`: against a plain `coli serve` they would only say

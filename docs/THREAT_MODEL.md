@@ -26,7 +26,8 @@ the folders you name, and never able to run a command. With one on, the router d
 
 - **The person who owns the machine** and anyone who can log in to it. A local user can reach a worker's port directly
   (it has no key) and can read the key file. There is no protection between users of one machine.
-- **Whoever holds the API key.** There is one shared key and no accounts. A key holder is an administrator.
+- **Whoever holds the router's own API key.** There are no accounts, and that key is an administrator's. A key made with `coli key add` is not: it runs models and uses the built-in tool
+  groups it was given and nothing that manages the router, and never the write tools ([builtin-tools.md](builtin-tools.md), "Keys of their own").
 - **The model files you installed.** Weights are read by our own loaders. A file made to break a parser is not defended
   against; take weights from sources you trust.
 - **The model's output is not trusted.** It is shown to you, and it can ask the extension for tools, which are
@@ -101,7 +102,7 @@ contain no secret), and everything under `/v1/` is refused with 401.
   key leaks (a shared dashboard link, a screenshot, a chat paste, the restart script's console output, the key file),
   rotate it: `restart-colibri.ps1 -NewKey` makes a new one and the old one stops working at once.
 - **A key holder reading what the built-in tools may read, and leaking it.** With the web tool and a readable folder both on, a page (or a file) can talk
-  the model into reading a file and putting it in the address it fetches next. There are no per-key scopes. Allow only folders you would be content to have read, and
+  the model into reading a file and putting it in the address it fetches next. A key of its own limits which tools a client gets, not which folders: allow only folders you would be content to have read, and
   leave `web` off if you do not need it ([builtin-tools.md](builtin-tools.md#what-it-does-not-defend)).
 - **A busy server.** Anyone with the key can fill the queue. Requests beyond it get 429, and a long prompt can occupy
   the single KV slot, which also throws away your own chat's cached start.

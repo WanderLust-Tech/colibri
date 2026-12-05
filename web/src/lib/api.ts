@@ -2,6 +2,7 @@ import { PREFER_ASYNC, runBackground, type Job } from "./jobs"
 import type { ModelDetails } from "./modelDetails"
 import type { LogLine, LogRead } from "./logTail"
 import type { ReplyStats } from "./replyStats"
+import { NO_KEYS, parseKeyListing, type KeyListing, type MadeKey } from "./keys"
 import { NO_TOOLS, parsePolicy, parseToolsListing, toolEventOf, type AnswerResult, type ToolEvent, type ToolsListing, type ToolsPolicy, type ToolsPolicyEdit, type TurnPart } from "./tools"
 
 export type ChatRole = "system" | "user" | "assistant"
@@ -910,6 +911,31 @@ export async function editToolsPolicy(baseUrl: string, apiKey: string, edit: Too
   const policy = parsePolicy(body?.policy)
   if (!policy) throw new Error("The router's answer did not include its tools policy.")
   return { folder: typeof body?.folder === "string" ? body.folder : null, policy }
+}
+
+/* The router's keys of their own (GET /v1/keys; lib/keys.ts). A router older than the feature, a plain `coli serve` and a page that holds a key of its
+   own (it may not manage keys) answer 404 or 403: nothing to show, not an error. */
+export async function listKeys(baseUrl: string, apiKey: string, signal?: AbortSignal): Promise<KeyListing> {
+  const response = await fetch(endpoint(baseUrl, "keys"), { headers: headers(apiKey), signal })
+  if (response.status === 404 || response.status === 403) return NO_KEYS
+  if (!response.ok) throw new Error(await responseError(response))
+  return parseKeyListing(await response.json())
+}
+
+/* POST /v1/keys. A name the router refuses (400, taken or not valid) or tools it will not give (400) throws with the router's own message. */
+export async function createKey(baseUrl: string, apiKey: string, name: string, tools: string[], signal?: AbortSignal): Promise<MadeKey> {
+  const response = await fetch(endpoint(baseUrl, "keys"), { method: "POST", headers: headers(apiKey), signal, body: JSON.stringify({ name, tools }) })
+  if (!response.ok) throw new Error(await responseError(response))
+  const body = (await response.json().catch(() => null)) as { key?: unknown; name?: unknown; tools?: unknown } | null
+  if (typeof body?.key !== "string" || !body.key) throw new Error("The router's answer did not include the key.")
+  return { name: typeof body.name === "string" ? body.name : name, tools: Array.isArray(body.tools) ? body.tools.filter((t): t is string => typeof t === "string") : tools, key: body.key }
+}
+
+/* POST /v1/keys/delete. A key that is gone already (404) is a success: the page wanted it gone. */
+export async function deleteKey(baseUrl: string, apiKey: string, name: string, signal?: AbortSignal): Promise<void> {
+  const response = await fetch(endpoint(baseUrl, "keys/delete"), { method: "POST", headers: headers(apiKey), signal, body: JSON.stringify({ name }) })
+  if (response.status === 404) return
+  if (!response.ok) throw new Error(await responseError(response))
 }
 
 /* A person's answer to a call the router is waiting on (POST /v1/tools/pending). 404 is not an error to show as one: the

@@ -86,16 +86,46 @@ has no limit beyond the key (it is not restricted to the router's own PC), check
 it. `allowSecrets`, `approvalSeconds` and `disabled` are edited in the file only, and a change from the route keeps them. No tool may write the policy file
 itself (`files_write` and `files_edit` refuse it, even in a folder allowed for writing).
 
+## Keys of their own
+
+The router's own key (`COLI_API_KEY`) can do everything, and so can whoever holds it. To give a laptop, a script or another person something smaller, make a
+**key of its own**: it runs models and uses only the tool groups it was given.
+
+```
+coli key add laptop --tools web,git      # prints the key once; the router keeps only a hash of it
+coli key                                  # the keys, by name, and what each may use
+coli key remove laptop                    # it stops working at once
+```
+
+The dashboard does the same (Settings, System, "API keys of their own": a name, ticks for Web, Files and Git, and the key shown once with a Copy button), and so does the
+API with the router's own key: `GET /v1/keys`, `POST /v1/keys {"name", "tools"}`, `POST /v1/keys/delete {"name"}`. On the router's PC `coli key` edits the file
+directly (`api-keys.json` in the setup folder, `COLI_API_KEYS` names another); for another machine it uses the API.
+
+| A key of its own | |
+|---|---|
+| **can** | run models (chat, completions, messages, responses, pictures, music, speech, transcriptions, embeddings, reranking); list the models and the voices; use the tool groups it was given (`web`, `files`, `git`, or single read-only tools such as `files_read`), through `colibri_tools` or `POST /v1/tools/NAME`; read `GET /v1/tools`, which shows what *it* may use and not where the folders are |
+| **cannot** | change the policy (`POST /v1/tools/policy`), answer or list approvals, make or list keys, switch, unload, install or uninstall models, change settings, presets, voices or MCP servers, cancel jobs, read the request log, the logs, the library or the telemetry (`/profile`, `/metrics`) |
+| **is never given** | the `write` group or any of its tools (`files_write`, `files_edit`, `git_add`, `git_commit`): a tool that changes files asks a person first, and a client that holds a key can say `confirm: true` itself, so a key that could write would skip the person |
+
+- **Closed by default.** What a key of its own may reach is the short list in `scoped_allows` (`router.py`); a route added later is refused to it until someone lists it. A refusal is a 403 that
+  names the key and what it may do.
+- **It never turns on what the policy has off.** The tools a key sees are the policy's, less what it was not given (`api_keys.restrict`): the listing, a direct call and `colibri_tools` all
+  read the same narrowed policy. The folders and the web switch are the policy's for every key: a scope is about *kinds of tool*, not about folders (there are no per-key folders).
+- **The loop uses the key that asked.** `colibri_tools` makes the router ask the model with the caller's own key, so a key of its own reaches the model with a key that may run models and nothing more.
+- **The key** is 256 random bits (`coli-` and 43 characters), shown once; the file keeps its SHA-256, compared in constant time. The file is read on each request (cached by its modification time), so
+  removing a key, or editing the file, takes effect at once. A file that is not valid refuses every key of its own, not the router's, and `GET /v1/keys` says why.
+- **The request log** names the key on each request it makes (`key`), never the key; making and removing a key are logged as `key:add` and `key:remove`.
+
 ## What it does not defend
 
-- **A key holder can grant themselves folders.** `POST /v1/tools/policy` needs only the key, so whoever holds it can allow any folder that exists on the
+- **A holder of the router's own key can grant themselves folders.** `POST /v1/tools/policy` needs only that key (a key of its own is refused it), so whoever holds it can allow any folder that exists on the
   router's PC (except a drive's top; secret-looking files stay unreadable unless `allowSecrets` is set in the file, which the route cannot change) and read it,
   or allow it for writing and write there. Before this route existed the policy could only be widened by someone at the router's PC; now it is as
   strong as the key, like everything else a key holder can do. If that is not acceptable on your network, do not expose the router to it, or keep the
   key off the machines you do not trust.
 - **A key holder with a granted folder can read it, and a client that sends `confirm: true` can write there.** The key is the only credential, so this
   is as strong as the key. Keep the folders few, keep writes to a scratch folder, and do not put the router on a network you do not trust
-  ([THREAT_MODEL.md](THREAT_MODEL.md)). There are no per-key scopes (a LAN key that may fetch but not read); that is the next step if the router is shared.
+  ([THREAT_MODEL.md](THREAT_MODEL.md)). The router's own key has no scopes; give a machine you trust less a key of its own (above).
 - **Reading files and fetching pages together can leak.** A page (or a file) can tell the model to read a file and put its contents in a URL to fetch.
   The secret-name rule and the question before every write do not stop that; the fetch of a URL with your data in it is a read as far as the router
   is concerned. If you allow both, allow only folders you would be content to have read.
@@ -129,6 +159,11 @@ With a real model (2026-11-26, Gemma 4 26B-A4B through the live router, the new 
 refused and the model said it was outside the allowed folders; a fetch of `example.com` failed on the certificate (above) and the model said so. The same run showed
 a model that wanted to find a file *by name* and made 15 calls because the search only read contents: it can now search by name.
 
+Keys of their own: 16, 22 and 9 tests (`test_api_keys.py`, `test_router_keys.py`, `test_keys_cli.py`) over the file, the scope, every management route a key of its own must not reach (29 of them,
+each also checked open to the router's key), the loop with its key, and the endpoints; **15 of 15 mutations of the scope rules** (every POST allowed, the policy and approval routes open, the gate removed,
+a key treated as the owner, the policy not narrowed, the listing showing the folders, telemetry, the request log, making keys, model management, `restrict`, `allows`, the write refusal, the hash comparison)
+were caught. The dashboard's section: 23 tests of the library, the requests and the view, and a headless-browser run (`web/tests/keys_ui.py`).
+
 ## The clients
 
 - **The dashboard** (pushed, live since 2026-11-26): a Tools switch next to Reasoning, shown when the router has tools on; a card per call with its result as plain text (never
@@ -144,5 +179,5 @@ a model that wanted to find a file *by name* and made 15 calls because the searc
 
 ## Not built
 
-Per-key scopes, a `coli chat` that uses these tools, a group picker in the dashboard, the extension reading `WebFetch` rules for `web_fetch`, a regex search
+Per-key folders, rate limits or model lists for a key of its own, a `coli chat` that uses these tools, a group picker in the dashboard, the extension reading `WebFetch` rules for `web_fetch`, a regex search
 (deliberately: a pattern the model writes can hang the router).
