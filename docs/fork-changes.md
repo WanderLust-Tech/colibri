@@ -50,7 +50,7 @@ the clone that serves port 8000):
 | `context_length` on the model card | `26af52c9` | yes | yes | yes (2026-11-10): `gemma4.exe` and `qwen36.exe` relinked, router restarted |
 | Z-Image-Turbo (text to picture) | `feat/zimage` | yes (`6a506de9`) | yes | yes (2026-11-18), 2.21 |
 | FLUX.2 klein 9B and 4B (text to picture and editing with reference pictures) | local main (2026-12-03) | yes (`0174bb79`) | yes | yes (2026-12-03: text to picture, then editing); both models uninstalled the same day (the user found the pictures mundane), the code stays, 2.45 |
-| The dashboard's tool-group picker (Web, Files, Git, Write chips beside the Tools switch; `colibri_tools` as a list) | local `main` (2026-12-05) | no | no | no, 2.60 |
+| The dashboard's tool-group picker (Web, Files, Git, Write chips beside the Tools switch; `colibri_tools` as a list) | `main` (2026-12-05) | yes (`ee7eddf3`) | yes | yes (2026-12-05): `web/dist` rebuilt (backup `dist.prev-groups`), 2.60 |
 | Keys of their own for the router (`coli key`, `api_keys.py`, the dashboard's API keys section; each runs models and uses only the tool groups it was given) | `main` (2026-12-05) | yes (`7ff655c3`) | yes | yes (2026-12-05): `web/dist` rebuilt (backup `dist.prev-keys`), router restarted, 2.59 |
 | The dashboard's JSON chip for JoyCaption captions (`caption.ts`, `CaptionModes`, `streamChat`'s `responseFormat`) | `main` (2026-12-05) | yes (`688e6969`) | yes | yes (2026-12-05): `web/dist` rebuilt in the live clone (backup `dist.prev-json`), 2.58 |
 | The register-blocked int8 GEMM (`chain_gemm.comp` QO = 2, `COLI_VK_CHAIN_GEMM_QO`; Z-Image step 0.77 to 0.68 s, Qwen-Image denoise 6.8 to 5.8 s) | `main` (2026-12-05) | yes (`b9accc9d`) | yes | yes (2026-12-05): `zimage.exe`, `qwenimage.exe`, `qwen36.exe`, `gemma4.exe` rebuilt (backups `.prev-qo`), router restarted, 2.57 |
@@ -920,7 +920,7 @@ Responses API to chat completions, which is all Codex speaks; the fork's `coli l
   decoder caught (the shift, a mid resnet, the mid attention, a shortcut, the SiLU of the last norm, a bias, an up block's resnets, the upsample, the groups, the shortcut's bias,
   the channel order).
 
-### 2.60 The dashboard's tool-group picker (`main`, 2026-12-05; local, not pushed, `web/dist` not rebuilt in the live clone)
+### 2.60 The dashboard's tool-group picker (`main`, 2026-12-05; pushed (fork `ee7eddf3`) and deployed: `web/dist` rebuilt in the live clone (backup `web/dist.prev-groups`); the router serves it, no restart)
 
 - **`lib/toolGroups.ts`**: `enabledGroups(listing)` (the groups with a tool the router has on, in the docs' order: web, files, git, write), `toolsRequest(listing, off)` (`true` with every enabled group ticked, the ticked groups when some are off, nothing when none is), `toggleGroup` (the last ticked group cannot be turned off). What is kept in `localStorage` (`colibri.toolsOff`) is the groups turned **off**, so a group the router adds later starts on and a stored off for a group that is not offered costs nothing. `streamChat`'s `tools` is `boolean | string[]`, sent as `colibri_tools`.
 - **The chat**: with the Tools switch on and more than one group on, a chip for each (`aria-pressed`, the Tools chip's look); six languages. The router already took group names (`builtin_tools.pick`), so nothing changed on its side. A scoped key's listing (2.59) has only what it may use, so the chips follow.
