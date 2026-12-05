@@ -50,7 +50,7 @@ the clone that serves port 8000):
 | `context_length` on the model card | `26af52c9` | yes | yes | yes (2026-11-10): `gemma4.exe` and `qwen36.exe` relinked, router restarted |
 | Z-Image-Turbo (text to picture) | `feat/zimage` | yes (`6a506de9`) | yes | yes (2026-11-18), 2.21 |
 | FLUX.2 klein 9B and 4B (text to picture and editing with reference pictures) | local main (2026-12-03) | yes (`0174bb79`) | yes | yes (2026-12-03: text to picture, then editing); both models uninstalled the same day (the user found the pictures mundane), the code stays, 2.45 |
-| `coli chat --tools` (the router runs the tools for the terminal chat; asks before a change; `/tools`) | local `main` (2026-12-05) | no | no | no, 2.61 |
+| `coli chat --tools` (the router runs the tools for the terminal chat; asks before a change; `/tools`) | `main` (2026-12-05) | yes (`1e60f746`) | yes | yes (2026-12-05): live clone fast-forwarded, no build or restart, 2.61 |
 | The dashboard's tool-group picker (Web, Files, Git, Write chips beside the Tools switch; `colibri_tools` as a list) | `main` (2026-12-05) | yes (`ee7eddf3`) | yes | yes (2026-12-05): `web/dist` rebuilt (backup `dist.prev-groups`), 2.60 |
 | Keys of their own for the router (`coli key`, `api_keys.py`, the dashboard's API keys section; each runs models and uses only the tool groups it was given) | `main` (2026-12-05) | yes (`7ff655c3`) | yes | yes (2026-12-05): `web/dist` rebuilt (backup `dist.prev-keys`), router restarted, 2.59 |
 | The dashboard's JSON chip for JoyCaption captions (`caption.ts`, `CaptionModes`, `streamChat`'s `responseFormat`) | `main` (2026-12-05) | yes (`688e6969`) | yes | yes (2026-12-05): `web/dist` rebuilt in the live clone (backup `dist.prev-json`), 2.58 |
@@ -921,7 +921,7 @@ Responses API to chat completions, which is all Codex speaks; the fork's `coli l
   decoder caught (the shift, a mid resnet, the mid attention, a shortcut, the SiLU of the last norm, a bias, an up block's resnets, the upsample, the groups, the shortcut's bias,
   the channel order).
 
-### 2.61 `coli chat --tools` (`main`, 2026-12-05; local, not pushed, not deployed)
+### 2.61 `coli chat --tools` (`main`, 2026-12-05; pushed (fork `1e60f746`) and deployed: nothing to build, `coli` is the script; tried from the live clone with a throwaway key of its own, removed after)
 
 - **`c/router_tools_cli.py`** (new): `open_session(spec, api, C)` reads `GET /v1/tools` and decides what to send (`true`, or the named groups and tools; refuses unknown names, drops and says what is off at the router, says when nothing is on, when the server has no tools (404) and when the key may not list them (401, 403));
   `show_event` prints the router's events; `ask` asks about a tool that changes something (**no terminal, end of input and Ctrl-C are a no**); `answer` posts to `/v1/tools/pending`; `list_session` is `/tools`.
