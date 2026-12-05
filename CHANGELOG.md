@@ -5,6 +5,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Qwen-Image edits: the vision tower's mergers on the card
+
+The last piece of the vision tower still on the CPU (the mergers after the last block and each deepstack tap) runs on the Vulkan chain, through a LayerNorm op that now takes rows up to 4608 wide (it stopped at 4096): a warm tower 0.55 s to 0.41 s on an RTX 5090, about 0.14 s of a 5.9 s edit.
+`COLI_VK_QI_VIT_MERGE=cpu` keeps them on the CPU. [docs/qwen-image.md](docs/qwen-image.md), [docs/fork-changes.md](docs/fork-changes.md) 2.63
+
 ### `coli run --tools`
 
 One question to a running router, answered with its own tools: the answer alone on stdout, the trace on stderr, so it can be piped or kept (`coli run --tools "what changed in the last commit?" > answer.txt`). Groups as in chat (`--tools web,git`); no terminal means a tool that changes files is declined.

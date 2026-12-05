@@ -285,6 +285,8 @@ With `COLI_VULKAN=1` every MoE engine (qwen36, qwen38, inkling, olmoe, kimi_k3, 
 | `COLI_VK_ZI_ATTN`, `COLI_VK_QI_ATTN`, `FLUX2_ATTN` | unset | `f32` keeps the f32 attention kernel in that engine; `coop` the older two-pass matrix kernel (Qwen-Image, FLUX.2). |
 | `COLI_VK_ATTN_BLOCK` | `16` | Rows from which the chain's attention takes the blocked shader (`chain_attnb.comp`: K and V read once per block of rows); `0` never. Below it, and at decode, `chain_attn.comp` as before. |
 | `COLI_VK_QI_VIT` | unset | `cpu` keeps Qwen-Image's vision tower (an edit's pictures into tokens) on the CPU instead of the device chain. |
+| `COLI_VK_QI_VIT_MERGE` | unset | `cpu` keeps the mergers of Qwen-Image's vision tower (the norm, two matrices and the exact GELU after the last block and each deepstack tap) on the CPU while the blocks stay on the device: a warm tower 0.55 s against 0.41 s with them on the device (RTX 5090). |
+| `COLI_VK_QI_VIT_TIME` | unset | `1` prints each vision-tower run's time on the device chain and where its mergers ran. |
 | `COLI_VK_QI_VIT_CHECK` | unset | `1` also runs the vision tower on the CPU and prints the device's distance (tokens and deepstack), for a test. |
 | `COLI_VK_QI_VAEENC` | unset | `cpu` keeps Qwen-Image's VAE encoder (an edit's reference pictures into latents) on the CPU. |
 | `COLI_VK_QI_VAEENC_CHECK` | unset | `1` also runs the VAE encoder on the CPU and prints the device's distance, for a test. |

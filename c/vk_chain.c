@@ -3839,7 +3839,7 @@ static int ke_ew(int kind, int mode, void *pc, size_t bytes, const VkcBind *bd, 
 }
 int vkc_enc_norm(VkcBuf *a, VkcBuf *b, VkcBuf *prm, VkcBuf *y, const VkcEncNorm *p) {
     VkPipeline pipe = ke_pipe();
-    if (!pipe || p->D < 1 || p->D > 4096) return 0;
+    if (!pipe || p->D < 1 || p->D > 4608) return 0;      /* chain_enc.comp's NK = 18 values a thread */
     VkcEncNorm c = *p;
     c.mode = 0;
     KC.kind = PK_NORM;

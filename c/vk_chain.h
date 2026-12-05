@@ -858,7 +858,7 @@ int vkc_wait_serial(unsigned long long serial);
  * each op's arithmetic.
  *   vkc_enc_norm   LayerNorm of a (+ b with VKC_ENC_ADD; the sum written back to a with
  *                  VKC_ENC_SUM) by w at w_off and the bias at bias_off (-1 none) in prm,
- *                  into y; D <= 4096
+ *                  into y; D <= 4608 (4096 until Qwen-Image's deepstack mergers, 4 x 1152 wide)
  *   vkc_enc_bias   y = act(y + bias) in place over n = rows*O (b_off -1: no bias)
  *   vkc_enc_geglu  y = act(u + bu) * (g + bg), u and g the halves of a 2I-wide row
  *   vkc_enc_rope   rotate-half RoPE in place on the query and key heads (part_off apart),

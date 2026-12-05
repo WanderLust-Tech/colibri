@@ -13,7 +13,9 @@
 //   x += h, then h = LayerNorm(x))
 //   y[y_off + r*y_row + i] = (t - mean) * rstd * w[w_off + i] (+ prm[bias_off + i] when
 //   bias_off >= 0), rstd = 1 / sqrt(var + eps), the biased variance.
-//   The engines sum in double; this is a float tree: they agree to rounding. D <= 4096.
+//   The engines sum in double; this is a float tree: they agree to rounding. D <= 4608: each
+//   of the 256 threads holds NK = 18 values of the row (4096 before; Qwen-Image's deepstack
+//   mergers normalise four 1152-wide patches at once, 4608).
 // mode 1, bias and activation, in place: y[y_off + r*y_row + o] = act(y[...] +
 //   prm[b_off + o]) (no bias when b_off < 0), one thread per (r, o < O); act 0 none,
 //   1 GELU (erf), 2 GELU (tanh), 3 ReLU.
@@ -58,6 +60,7 @@ layout(push_constant) uniform P { int v[32]; } p;
 #define MODE p.v[0]
 
 shared float red[256];
+#define NK 18          // mode 0: the values of a row each thread holds (256 NK >= D)
 #define BQ 16
 #define BK 32
 #define HDM 128
@@ -106,9 +109,9 @@ void layernorm() {
     float eps = intBitsToFloat(p.v[12]);
     int r = int(gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x), tid = int(gl_LocalInvocationID.x);
     if (r >= rows) return;
-    float t[16];
+    float t[NK];
     float s = 0.0;
-    for (int k = 0; k < 16; k++) {
+    for (int k = 0; k < NK; k++) {
         int i = tid + 256 * k;
         t[k] = 0.0;
         if (i < D) {
@@ -120,11 +123,11 @@ void layernorm() {
     }
     float mean = sum256(s, tid) / float(D);
     float q = 0.0;
-    for (int k = 0; k < 16; k++) { int i = tid + 256 * k; if (i < D) { float c = t[k] - mean; q += c * c; } }
+    for (int k = 0; k < NK; k++) { int i = tid + 256 * k; if (i < D) { float c = t[k] - mean; q += c * c; } }
     float var = sum256(q, tid) / float(D);
     float rstd = 1.0 / sqrt(var + eps);
     // every read of the row is done (the sums' barriers): the row may now be rewritten
-    for (int k = 0; k < 16; k++) {
+    for (int k = 0; k < NK; k++) {
         int i = tid + 256 * k;
         if (i >= D) continue;
         if ((flags & 2) != 0) a[a_off + r * a_row + i] = t[k];

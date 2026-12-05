@@ -50,6 +50,7 @@ the clone that serves port 8000):
 | `context_length` on the model card | `26af52c9` | yes | yes | yes (2026-11-10): `gemma4.exe` and `qwen36.exe` relinked, router restarted |
 | Z-Image-Turbo (text to picture) | `feat/zimage` | yes (`6a506de9`) | yes | yes (2026-11-18), 2.21 |
 | FLUX.2 klein 9B and 4B (text to picture and editing with reference pictures) | local main (2026-12-03) | yes (`0174bb79`) | yes | yes (2026-12-03: text to picture, then editing); both models uninstalled the same day (the user found the pictures mundane), the code stays, 2.45 |
+| Qwen-Image's vision-tower mergers on the chain (`qvt_merge_dev`; the encoder LayerNorm up to 4608 wide); a warm tower 0.55 s to 0.41 s | local `main` (2026-12-05) | no | no | no, 2.63 |
 | `coli run --tools` (one question to a router, the answer alone on stdout, the trace on stderr) | `main` (2026-12-05) | yes (`f36143d6`) | yes | yes (2026-12-05): live clone fast-forwarded, no build or restart, 2.62 |
 | `coli chat --tools` (the router runs the tools for the terminal chat; asks before a change; `/tools`) | `main` (2026-12-05) | yes (`1e60f746`) | yes | yes (2026-12-05): live clone fast-forwarded, no build or restart, 2.61 |
 | The dashboard's tool-group picker (Web, Files, Git, Write chips beside the Tools switch; `colibri_tools` as a list) | `main` (2026-12-05) | yes (`ee7eddf3`) | yes | yes (2026-12-05): `web/dist` rebuilt (backup `dist.prev-groups`), 2.60 |
@@ -921,6 +922,17 @@ Responses API to chat completions, which is all Codex speaks; the fork's `coli l
 - **Held**: the tiny oracle's VAE stage on the card agrees with diffusers to 7e-7 (the CPU: 8e-7), the 12 serve tests pass with and without a card, 11 mutations of the device
   decoder caught (the shift, a mid resnet, the mid attention, a shortcut, the SiLU of the last norm, a bias, an up block's resnets, the upsample, the groups, the shortcut's bias,
   the channel order).
+
+### 2.63 Qwen-Image's vision-tower mergers on the chain (`main`, 2026-12-05; local, not pushed, not deployed)
+
+- **`chain_enc.comp` mode 0 (LayerNorm)** now holds `NK = 18` values a thread (256 threads: rows up to **4608**, 4096 before); `vkc_enc_norm` accepts `D <= 4608` (4609 is refused). The deepstack mergers normalise four 1152-wide patches at once. Every other user of the op (Laya, GLiNER2.5 Decide, JoyCaption's SigLIP, the ASR encoder, FLUX.2) runs the same arithmetic with two more values a thread that nothing fills.
+- **`qvt_merge_dev`** (`qwenimage_chain.h`): merger j on the tower's own `x`: n patches are in merge-block order, so four adjacent patches are already one row of `W = 4 hidden` values (no copy); LayerNorm (the deepstack form over `W`; the final merger normalises each patch over `hidden` first), fc1, the exact GELU (`VKC_ENC_ACT_GELU`),
+  fc2, each merger's rows in `mdv` and one copy down. The mergers' norm weights and the four biases are in the tower's parameter buffer after the patch bias (`qvt_moff`: regular for the deepstack mergers, the final one last), the eight matrices (bf16, 320 MB) go up with the others. The deepstack merger runs in the frame right after its block. A matrix the device refuses, a norm wider than 4608 or `COLI_VK_QI_VIT_MERGE=cpu`
+  keeps the old path (taps down, mergers on the CPU).
+- **Measured** (RTX 5090, warm, a 768x768 edit of a 1024 picture): the vision tower **0.55 s to 0.41 s** (the mergers' share: 6 to 10 ms after the device's frame, against about 140 ms on a quiet CPU; 293 ms measured once under load), a warm edit 6.0 s to 5.85 s. Against the CPU's tower: tokens 7.1e-6 relative, deepstack 4.6e-6 (the tower alone was 7e-6 before); the tiny two-picture oracle 5.5e-7.
+  An edit's picture against the CPU-mergers one: at most 7 of 255, 63.2 dB, 7.5% of the pixels (rounding through 8 denoising steps); each path repeats bit for bit.
+- **Held**: `test_vk_chain` (new `test_enc_norm`: widths 768, 1152, 4096, 4097, 4608 with and without a bias, the residual form written back, and the refusal at 4609); the tiny whole-edit oracle with `COLI_VK_QI_VIT_CHECK=1`; **19 of 19 (and 4 of 4 of the norm shader's) mutants of the merger code caught** (the norm's rows and width, the offsets and the two biases, the activation, the output rows and the block each merger writes, fc1 and fc2 swapped, the wrong merger's matrices, the upload of the norm and the bias, the downloaded rows, the tap's block, the final merger not run).
+- **Honest size**: 0.14 s of a 5.9 s edit (2.4%). The edit is now 3.25 s of denoising, 1.9 s of encode (0.41 s the tower, 0.19 s the text encoder, 0.19 s the VAE encoder, 1.03 s the reference prefix) and 0.56 s of decode.
 
 ### 2.62 `coli run --tools` (`main`, 2026-12-05; pushed (fork `f36143d6`) and deployed: live clone fast-forwarded, no build or restart; tried from the live clone with a throwaway key, removed after)
 

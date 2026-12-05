@@ -428,9 +428,11 @@ The vision tower (27 blocks, 576 tokens at 768x768) runs on the device too (`qvt
 (the same 1152-wide, 16-head, 72-wide-head shapes): the patches as the rows of the patch matrix, the position embedding (bilinear over the learned
 grid) added from the host, then per block a LayerNorm with weight and bias, the fused q/k/v matmul and its bias (one `[3 hidden]` row a token), the
 2-D rotary (the host's cos/sin table), the full attention (`vkc_enc_attn`), the projection, a LayerNorm and the tanh-GELU MLP, with the blocks the
-deepstack reads and the last coming down as they are; the mergers (a LayerNorm over groups of four tokens, 4608 wide, past the device norm's 4096,
-and two matrices) run on the CPU. The weights stay bf16 (1.1 GB, up once) and a server keeps the tower loaded between edits now (a load from disk was
+deepstack reads and the last coming down as they are; the mergers (a LayerNorm over groups of four tokens, 4608 wide, and two matrices with the exact GELU between) run on the
+device too since 2026-12-05 (`chain_enc.comp`'s norm takes rows up to 4608 now; four adjacent patches are one row of the tower's output, so there is no copy; `COLI_VK_QI_VIT_MERGE=cpu` keeps them on the CPU). The weights stay bf16 (1.1 GB, up once) and a server keeps the tower loaded between edits now (a load from disk was
 0.5 s an edit). `COLI_VK_QI_VIT=cpu` keeps it on the CPU, `COLI_VK_QI_VIT_CHECK=1` prints the distance (7e-6 relative on the real model).
+With the mergers on the device a warm vision tower takes 0.41 s, not 0.55 s (the mergers were 0.14 s on a quiet machine, 0.29 s under load), against the CPU's 7.1e-6 relative on the real model (4.6e-6 on the deepstack rows); an edit's picture differs from the
+CPU-mergers one by at most 7 of 255 (63.2 dB, 7.5% of the pixels), which is the matrices' rounding carried through 8 denoising steps, and each path repeats itself bit for bit.
 The VAE encoder runs on the device (`qve_encode` in `qwenimage_vae_vk.h`): the decoder's resnet and convolution helpers on the encoder's own
 parameters, FLUX.2's stride-2 taps (`vkc_vae_s2`) for the down convolutions, and `chain_vae.comp`'s new mode 2 for the AvgDown3D shortcut (the pooled
 input added to each down block's output); the mid block's single-head attention stays on the CPU between the two mid resnets, as in the decoder.

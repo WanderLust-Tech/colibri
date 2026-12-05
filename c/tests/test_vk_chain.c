@@ -188,6 +188,44 @@ static void test_norm(int flags, int inplace) {
     free(x); free(w); free(ref); free(y);
 }
 
+/* ---- the encoders' LayerNorm (chain_enc.comp mode 0): widths up to NK = 18 values a thread (4608), the residual sum written back, a bias or none ---- */
+static void test_enc_norm(int rows, int D, int flags, int with_bias, int expect_ok) {
+    size_t n = (size_t)rows * D;
+    float *a = fvec(n, 2.f), *b = fvec(n, 1.f), *w = fvec((size_t)D, 1.f), *bias = fvec((size_t)D, 0.5f);
+    float *ref = malloc(n * sizeof *ref), *sum = malloc(n * sizeof *sum);
+    for (int r = 0; r < rows; r++) {
+        const float *ar = a + (size_t)r * D, *br = b + (size_t)r * D;
+        double m = 0, v = 0;
+        for (int i = 0; i < D; i++) { sum[(size_t)r * D + i] = (flags & VKC_ENC_ADD) ? ar[i] + br[i] : ar[i]; m += sum[(size_t)r * D + i]; }
+        m /= D;
+        for (int i = 0; i < D; i++) { double c = sum[(size_t)r * D + i] - m; v += c * c; }
+        v /= D;
+        double rstd = 1.0 / sqrt(v + 1e-5);
+        for (int i = 0; i < D; i++) ref[(size_t)r * D + i] = (float)((sum[(size_t)r * D + i] - m) * rstd * w[i] + (with_bias ? bias[i] : 0.0));
+    }
+    /* the parameters buffer: the weight, then the bias */
+    float *prm_h = malloc((size_t)2 * D * sizeof *prm_h);
+    memcpy(prm_h, w, (size_t)D * 4); memcpy(prm_h + D, bias, (size_t)D * 4);
+    VkcBuf *ab = up(a, n), *bb = up(b, n), *pb = up(prm_h, (size_t)2 * D), *yb = vkc_buf(n * 4, VKC_DEV);
+    VkcEncNorm p = {0, rows, D, 0, D, 0, D, 0, D, 0, with_bias ? D : -1, flags, 1e-5f};
+    vkc_begin(); int ok = vkc_enc_norm(ab, bb, pb, yb, &p); vkc_submit(1);
+    if (!expect_ok) { CHECK(!ok, "enc norm D %d: refused", D); }
+    else {
+        float *y = down(yb, 0, n);
+        double e = relerr(y, ref, n, 1e-3);
+        CHECK(ok && e < 2e-5, "enc norm rows %d D %d flags %d bias %d: err %.2e", rows, D, flags, with_bias, e);
+        if (flags & VKC_ENC_SUM) {
+            float *aw = down(ab, 0, n);
+            double es = relerr(aw, sum, n, 1e-3);
+            CHECK(es < 1e-6, "enc norm D %d: the sum written back to a: err %.2e", D, es);
+            free(aw);
+        }
+        free(y);
+    }
+    vkc_free(ab); vkc_free(bb); vkc_free(pb); vkc_free(yb);
+    free(a); free(b); free(w); free(bias); free(ref); free(sum); free(prm_h);
+}
+
 /* ---- rope ------------------------------------------------------------------------- */
 static void test_rope(void) {
     int rows = 5, heads = 3, hd = 16, seg = 24, half = 4, rowst = heads * seg;
@@ -4683,6 +4721,14 @@ int main(int argc, char **argv) {
     printf("matmul done\n");
     test_norm(VKC_NORM_ADD1, 0); test_norm(VKC_NORM_ADD1, 1); test_norm(0, 0); test_norm(VKC_NORM_NOW, 1); test_norm(VKC_NORM_L2 | VKC_NORM_NOW, 0);
     printf("norm done\n");
+    if (vkc_enc_ready()) {      /* the encoders' LayerNorm: up to 4608 wide (NK = 18 values a thread), the old limit and the first width past it, the residual form, no bias, and the refusal */
+        const int dd[5] = {768, 1152, 4096, 4097, 4608};
+        for (int i = 0; i < 5; i++) { test_enc_norm(5, dd[i], 0, 1, 1); test_enc_norm(3, dd[i], 0, 0, 1); }
+        test_enc_norm(3, 1152, VKC_ENC_ADD | VKC_ENC_SUM, 1, 1);
+        test_enc_norm(3, 4608, VKC_ENC_ADD | VKC_ENC_SUM, 1, 1);
+        test_enc_norm(2, 4609, 0, 1, 0);
+        printf("enc norm done\n");
+    }
     for (int k = 0; k < 2; k++) {   /* a verify's rows: the decode step's bits each */
         int f = k ? 4 : 1;
         test_gemv_rows(f, 2, 2048, 512); test_gemv_rows(f, 3, 4096, 256); test_gemv_rows(f, 4, 2048, 300);
