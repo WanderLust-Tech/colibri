@@ -103,6 +103,7 @@ static size_t qic_block_bytes(DitBlock *B) {
  * blocks the device keeps (all, or what its free memory holds after a 1024x1024 step's
  * buffers, a prompt of 256 tokens' keys and values and COLI_VK_TIER_RESERVE_GB). */
 static void qic_plan(Dit *d) {
+    vkc_gemm_tt(2);   /* a step's GEMMs have thousands of rows: two token tiles a workgroup run them 10-14% faster than four on 32-wide subgroups (vk_chain.h) */
     g_qic_on = vkc_init() && coli_vk_chain_decide("qwenimage", -1, COLI_VK_CHAIN_ON) == COLI_VK_CHAIN_ON;
     int L = d->layers, R = L;
     size_t block = qic_block_bytes(&d->B[0]), avail = 0;
@@ -792,6 +793,7 @@ static void qic_report(void) {
     fprintf(stderr, "[VK] qwenimage chain: %llu steps, %llu frames (%llu ops, %llu matmuls, %llu tiled GEMM), "
                     "%.1f ms waiting for the device, %.1f MiB on the device\n",
             g_qic.steps, st.frames, st.ops, st.matmuls, st.gemms, st.wait_ms, st.dev_bytes / 1048576.0);
+    vkc_prof_print();   /* COLI_VK_CHAIN_PROF=1 or 2: where the device time goes */
     if (g_qic.streamed)
         fprintf(stderr, "[VK] qwenimage chain: %d blocks streamed, %.1f MiB uploaded\n", g_qic.streamed,
                 g_qic.stream_bytes / 1048576.0);

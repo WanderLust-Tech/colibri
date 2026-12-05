@@ -157,7 +157,7 @@ typedef struct {
     VkPipeline attn_h, adec_h; int attn_h_tried, adec_h_tried;   /* chain_attn and chain_attn_dec over a float16 cache (KV16) */
     VkShaderModule mod_mdec; VkPipeline mdec; int mdec_tried;   /* chain_mla_dec.comp (the same scratch) */
     /* chain_gemm.comp: int8/int4 prompt GEMMs, x rounded to f16 once (COLI_VK_CHAIN_GEMM) */
-    VkShaderModule mod_tg; VkPipeline tg;
+    VkShaderModule mod_tg; VkPipeline tg; VkPipeline tgp[9]; int tg_req;   /* tgp[tt]: chain_gemm at tt token tiles of 16 rows a workgroup, made on first use; tg is tt = 4 */
     VkShaderModule mmod[PM_N]; VkPipeline mpipe[PM_N]; int mla_ok;   /* chain_mla, chain_hgemv, chain_dsa */
     /* chain_attn_flash.comp: the attention core on the matrix units for prompt chunks,
      * one pipeline per (head dim, query heads per kv head) */
@@ -490,6 +490,25 @@ static VkPipeline coop_pipe(VkShaderModule m, const VkSpecializationInfo *si) {
     if (chain_pipe(&ci, &p) != VK_SUCCESS) return VK_NULL_HANDLE;
     return p;
 }
+/* chain_gemm.comp at tt token tiles of 16 rows a workgroup (its constant 0), or VK_NULL_HANDLE */
+static VkPipeline tg_make(int tt) {
+    int32_t v = tt;
+    VkSpecializationMapEntry me = {0, 0, 4};
+    VkSpecializationInfo si = {1, &me, 4, &v};
+    return KC.mod_tg ? coop_pipe(KC.mod_tg, &si) : VK_NULL_HANDLE;
+}
+/* The token tiles of the prompt GEMM's workgroup: COLI_VK_CHAIN_GEMM_TT (2, 4 or 8, any device) or what the engine asked for with vkc_gemm_tt
+ * (32-wide subgroups only: it is measured there), else 4 */
+static int tg_tt(void) {
+    static int env = -1;
+    /* 2, 4 or 8 only: the shader stages x as 64 / XPL lanes a row in XPL / 8 groups of eight, XPL = 16 TT * 64 / 256 = 4 TT, which has to be a
+     * multiple of 8 dividing 64 (1 stages nothing, 3, 5, 6 and 7 part of each row: a wrong GEMM, in less time) */
+    if (env < 0) { const char *e = getenv("COLI_VK_CHAIN_GEMM_TT"); int v = e ? atoi(e) : 0; env = v == 2 || v == 4 || v == 8 ? v : 0; }
+    if (env) return env;
+    int v = KC.tg_req;
+    return (v == 2 || v == 4 || v == 8) && KC.core.coop_sg == 32 ? v : 4;
+}
+void vkc_gemm_tt(int tt) { KC.tg_req = tt; }
 /* COLI_VK_<name>=0 keeps a family of matrix-unit shaders off */
 static int coop_on(const char *env) {
     const char *e = getenv(env);
@@ -699,19 +718,8 @@ int vkc_init(void) {
         const char *e = getenv("COLI_VK_CHAIN_GEMM");
         if ((KC.core.coop_sg == 64 || KC.core.coop_sg == 32) && !(e && *e == '0') &&
             (KC.mod_tg = load_module(KC.core.spv_path, "chain_gemm.spv"))) {
-            int32_t tt = 4;
-            VkSpecializationMapEntry me = {0, 0, 4};
-            VkSpecializationInfo si = {1, &me, 4, &tt};
-            VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT rss = {
-                .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT,
-                .requiredSubgroupSize = (uint32_t)KC.core.coop_sg};
-            VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-                .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .pNext = &rss,
-                          .flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT_EXT,
-                          .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = KC.mod_tg, .pName = "main",
-                          .pSpecializationInfo = &si}, .layout = KC.pl};
-            host_first();
-            if (chain_pipe(&ci, &KC.tg) != VK_SUCCESS) KC.tg = VK_NULL_HANDLE;
+            KC.tg = tg_make(4);
+            KC.tgp[4] = KC.tg;
         }
     }
     /* the fp32 tiled GEMM at the backend's tiles; none = every S on the GEMV */
@@ -1592,7 +1600,10 @@ static int matmul_aligned(const ColiVkTensorInfo *ti, VkcBuf *x, size_t xb, VkcB
     }
     else if (path >= 0 && KC.tg && !ti->wide && (ti->fmt == 1 || ti->fmt == 2 || (ti->fmt == 4 && ti->gs >= 8 && ti->gs % 8 == 0)) &&
              ti->I % 64 == 0 && ti->O % 128 == 0 && ti->rowWords % 4 == 0) {
-        ok = record(KC.tg, bd, 4, &pc, sizeof pc, (uint32_t)((S + 63) / 64), (uint32_t)(ti->O / 128), 1);
+        int tt = tg_tt();
+        VkPipeline tp = KC.tgp[tt] ? KC.tgp[tt] : (KC.tgp[tt] = tg_make(tt));
+        if (!tp) { tt = 4; tp = KC.tg; }
+        ok = record(tp, bd, 4, &pc, sizeof pc, (uint32_t)((S + 16 * tt - 1) / (16 * tt)), (uint32_t)(ti->O / 128), 1);
         KC.st.tile_gemms += ok;
     }
     else if (path >= 0)
@@ -4134,7 +4145,7 @@ void vkc_shutdown(void) {
         if (KC.mmod[i]) vkDestroyShaderModule(KC.dev, KC.mmod[i], NULL);
     }
     for (int i = 0; i < KC.ngemm; i++) vkDestroyPipeline(KC.dev, KC.gemm[i], NULL);
-    if (KC.tg) vkDestroyPipeline(KC.dev, KC.tg, NULL);
+    for (int i = 0; i < 9; i++) if (KC.tgp[i]) vkDestroyPipeline(KC.dev, KC.tgp[i], NULL);   /* tgp[4] is tg */
     if (KC.mod_tg) vkDestroyShaderModule(KC.dev, KC.mod_tg, NULL);
     for (int i = 0; i < KC.ndnrec; i++) vkDestroyPipeline(KC.dev, KC.dnrec[i], NULL);
     for (int i = 0; i < KC.ndnrr; i++) if (KC.dnrr[i]) vkDestroyPipeline(KC.dev, KC.dnrr[i], NULL);

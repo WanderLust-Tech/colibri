@@ -5,6 +5,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Diffusion steps: a better tile for the int8 GEMM, and the profile of a step
+
+The Z-Image and Qwen-Image chains now print the chain profile (`COLI_VK_CHAIN_PROF=1` or `2`), which shows a 1024x1024 step is 78% int8 GEMM, 15% attention. The GEMM's workgroup takes two 16-row token tiles instead of four
+on a 32-wide-subgroup device (`vkc_gemm_tt`, `COLI_VK_CHAIN_GEMM_TT`): the steps are 10 to 14% faster, the pictures bit for bit the same (Z-Image 0.86 s to 0.77 s a step, Qwen-Image 0.97 s to 0.85 s, RTX 5090).
+[docs/fork-changes.md](docs/fork-changes.md) 2.56
+
 ### Z-Image: the VAE's mid attention on the card
 
 The one piece of Z-Image's VAE decode still on the CPU, the single-head attention over every pixel in the middle block, runs on the Vulkan chain through a new bidirectional mode of `chain_attnf.comp`

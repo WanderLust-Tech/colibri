@@ -50,6 +50,7 @@ the clone that serves port 8000):
 | `context_length` on the model card | `26af52c9` | yes | yes | yes (2026-11-10): `gemma4.exe` and `qwen36.exe` relinked, router restarted |
 | Z-Image-Turbo (text to picture) | `feat/zimage` | yes (`6a506de9`) | yes | yes (2026-11-18), 2.21 |
 | FLUX.2 klein 9B and 4B (text to picture and editing with reference pictures) | local main (2026-12-03) | yes (`0174bb79`) | yes | yes (2026-12-03: text to picture, then editing); both models uninstalled the same day (the user found the pictures mundane), the code stays, 2.45 |
+| Diffusion steps: the int8 GEMM at two token tiles (`vkc_gemm_tt`, `COLI_VK_CHAIN_GEMM_TT`), the chain profile printed; Z-Image step 0.86 to 0.77 s | local `main` (2026-12-04) | no | no | no, 2.56 |
 | Z-Image's VAE mid attention on the chain (`zvv_attn`, `chain_attnf.comp` bidirectional mode; warm 1024 decode 2.16 s to 1.11 s) | `main` (2026-12-04) | yes (`a56c6e45`) | yes | yes (2026-12-04: `vk_chain.o` and `zimage.exe` rebuilt in the live clone, backups `*.prev-vaeattn`, router restarted; through the router a warm 1024 render 9.5 s, decode 1.28 s), 2.55 |
 | Qwen-Image's vision tower and VAE encoder on the chain (`qvt_run`, `qve_encode`, `chain_vae.comp` mode 2; warm edit 14.9 s to 7.1 s) | `main` (2026-12-04) | yes (`307c96f8`) | yes | yes (2026-12-04: `qwenimage.exe` rebuilt, backup `qwenimage.exe.prev-vae`, router restarted; a warm 768 edit 7.2 s through the router), 2.54 |
 | Qwen-Image's text encoder on the chain (`qte_run`, 6.4 s to 0.23 s for an edit's prompt) | `main` (2026-12-04) | yes (`15f2fb28`) | yes | yes (2026-12-04), 2.53 |
@@ -914,6 +915,19 @@ Responses API to chat completions, which is all Codex speaks; the fork's `coli l
 - **Held**: the tiny oracle's VAE stage on the card agrees with diffusers to 7e-7 (the CPU: 8e-7), the 12 serve tests pass with and without a card, 11 mutations of the device
   decoder caught (the shift, a mid resnet, the mid attention, a shortcut, the SiLU of the last norm, a bias, an up block's resnets, the upsample, the groups, the shortcut's bias,
   the channel order).
+
+### 2.56 Where a diffusion step goes, and the int8 GEMM's tile (`main`, 2026-12-04; local, not pushed, not deployed)
+
+- **The profile** (`COLI_VK_CHAIN_PROF=2` now prints from `zic_report` and `qic_report` too, as FLUX.2's did): Z-Image 1024x1024, 16 steps and two decodes, 14.5 s of device time: the tiled int8 GEMM 11.25 s (78%), attention 2.17 s (15%, VAE's included),
+  element-wise 0.50, norm 0.33, rope 0.14, copy 0.08. Three shapes are 10.7 s of it (at 4160 rows: 10240x3840 4.5 ms, 3840x3840 1.74 ms, 3840x10240 4.9 ms a call, about 72 TFLOPS: roughly a third of the card's FP16 tensor peak).
+  So the denoise is GEMM-bound; the rest is small.
+- **`vkc_gemm_tt`** / **`COLI_VK_CHAIN_GEMM_TT`**: the token tiles of `chain_gemm.comp`'s workgroup (pipelines made on first use, the grid follows). The diffusion chains ask for 2 where the subgroups are 32 wide (NVIDIA; others keep 4, unmeasured): a step
+  0.86 to 0.77 s (Z-Image, 1024x1024; 0.48 to 0.42 at 768, 0.22 to 0.19 at 512), Qwen-Image 0.97 to 0.85 s, warm renders 9.0 to 8.2 s (Z-Image) and 9.0 to 8.0 s (Qwen-Image); the pictures of both are bit for bit the TT=4 ones (max diff 0).
+  Only 2, 4 and 8 are valid: the shader stages x as `64 / XPL` lanes a row in `XPL / 8` groups, XPL = 4 TT, so 1 stages nothing and 3, 5, 6, 7 stage part of each row. **A wrong GEMM that runs in less time**: TT=3 timed 0.60 s a step (30% faster)
+  and drew garbage (every pixel different); found because the pictures were compared. `test_vk_chain` now runs the int8 and int4 GEMMs at 2 and 8 tiles, over partial blocks, and at the values that must be ignored (1, 3, 5, 6, 7, 9, -1); it failed on 1 before the
+  valid set was cut to 2, 4, 8.
+- **Not done**: a register-blocked GEMM (two output tiles a subgroup, so each A tile loaded from shared memory feeds twice the multiplies; 256 outputs a workgroup) is the next step if this is worth more: five shared-memory tile loads a four
+  multiplies is where the kernel sits now. A `MAXQ=1` variant for 32-wide subgroups (no registers held for a second tile) made no difference, the compiler already dropped them.
 
 ### 2.55 Z-Image's VAE mid attention on the chain (`main`, 2026-12-04; pushed (fork `a56c6e45`) and deployed 2026-12-04)
 

@@ -102,6 +102,11 @@ int  vkc_finish(void);        /* wait for every submitted frame */
  * the host records the next. 1, or 0 on a lost device. COLI_VK_CHAIN_SPLIT=0 keeps one
  * frame a forward, n sends every n layers. */
 int  vkc_split_layers(void);
+/* Token tiles (16 rows each) of a workgroup of the int8/int4 prompt GEMM (chain_gemm.comp): 2, 4 or 8 (the shader's staging takes only these),
+ * on a device with 32-wide subgroups (NVIDIA); 0 = the default, 4. The diffusion engines ask for 2, where their steps' GEMMs (thousands of rows) run
+ * 10 to 14% faster (RTX 5090, Z-Image and Qwen-Image, 512 to 1024 pixels); the sums of an output are in the same order at any tile count.
+ * COLI_VK_CHAIN_GEMM_TT=n overrides it on any device. */
+void vkc_gemm_tt(int tt);
 int  vkc_layer_recorded(int *layers);
 
 /* transfers, recorded into the open frame (offsets and counts in floats) */
