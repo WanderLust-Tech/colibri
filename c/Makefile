@@ -3095,7 +3095,14 @@ tests/test_rans$(EXE): tests/test_rans.c
 # compiled decode arm on every accepted record. NOT a test gate (sanitizer
 # flags differ from the normal build); build+run on demand:
 #   make fuzz-rans
+# Linking with the sanitizers needs their runtime (libasan, libubsan); MSYS2's mingw gcc ships neither
+# (`cannot find -lubsan`), so these targets say so first instead of failing at the link (test-asan
+# would have already run `make clean`). Run them on Linux / the CI.
+define NEED_SAN
+	@echo 'int main(void){return 0;}' | $(CC) -x c - -fsanitize=address,undefined -o .san-probe$(EXE) >/dev/null 2>&1 	  && rm -f .san-probe$(EXE) 	  || { rm -f .san-probe$(EXE); echo "$@ needs the ASan/UBSan runtime, which this toolchain does not have (MSYS2 mingw gcc: none): run it on Linux or in the CI" >&2; exit 1; }
+endef
 fuzz-rans: tests/fuzz_rans.c rans.h
+	$(NEED_SAN)
 	$(CC) -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
 	  -Wall -Wextra -Wno-unused-parameter -Wno-unused-function \
 	  tests/fuzz_rans.c -o tests/fuzz_rans -lm
@@ -3108,6 +3115,7 @@ fuzz-rans: tests/fuzz_rans.c rans.h
 # (FUZZ_ITERS, default 3000). NOT a test gate; build+run on demand:
 #   make fuzz-glm53-worker GLM53_FUZZ_FIXTURE=/tmp/glm53_stream-i4
 fuzz-glm53-worker: tests/fuzz_glm53_worker.c glm53.c
+	$(NEED_SAN)
 	$(CC) -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
 	  -fopenmp -pthread -Wall -Wextra -Wno-unused-parameter -Wno-unused-function \
 	  -Wno-misleading-indentation -Wno-format-truncation \
@@ -3964,6 +3972,7 @@ ASAN_ENV     = ASAN_OPTIONS=detect_leaks=0:detect_stack_use_after_return=0 UBSAN
 # Unix test binaries at all (it globbed only *.exe), and without that step this
 # target re-runs binaries built with the NORMAL flags and reports them clean.
 test-asan:
+	$(NEED_SAN)
 	@$(MAKE) clean
 	@$(ASAN_ENV) $(MAKE) test-c EXTRA_CFLAGS="$(ASAN_CFLAGS)" EXTRA_LDFLAGS="$(ASAN_LDFLAGS)"
 	@echo "test-asan: suite clean under ASan + UBSan"
