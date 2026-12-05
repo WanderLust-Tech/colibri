@@ -5,6 +5,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### `coli chat --tools`
+
+The terminal chat can use the router's own tools (fetch web pages, read files and git repositories, change files after you say yes): `coli chat --tools` offers every tool that is on, `--tools web,git` only those groups. The router runs the loop; each call is
+shown, and a tool that changes something asks you first (no terminal means no).
+[docs/builtin-tools.md](docs/builtin-tools.md), [docs/fork-changes.md](docs/fork-changes.md) 2.61
+
 ### Dashboard: choose the tool groups a chat offers
 
 With Tools on, a chip for each tool group the router has on (Web, Files, Git, Write) lets a chat offer only some of them, so it pays context tokens only for those. All ticked sends `colibri_tools: true` as before; fewer sends the list of groups.

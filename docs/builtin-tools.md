@@ -166,6 +166,12 @@ were caught. The dashboard's section: 23 tests of the library, the requests and 
 
 ## The clients
 
+- **`coli chat --tools`** (2026-12-05): the terminal chat sends `colibri_tools` and the router runs the loop (the third way above), so nothing runs on the machine you type at. `--tools` offers every tool that is on, `--tools web,git`
+  only those groups or tools (a name that is not a tool or group is refused, one that is off at the router is said and dropped). Each call is shown (`⚙ files_read {...}  (read-only)`, then `✓ 1422 chars` and the first line of the result), the text of the
+  model before a tool is shown as it arrives, and a tool that changes something prints what it will do and asks: `y`, `N` (the default), `a` for always in this conversation; **with no terminal to ask, or on Ctrl-C or end of input, the answer is no**. The answer goes to
+  `POST /v1/tools/pending`, which needs the router's own key (a key of its own is refused it, and cannot be given a write tool anyway). `/tools` lists what the chat offers. The history keeps your questions and the model's answers, not the tool exchanges, as the dashboard does.
+  Not together with `--mcp` (there the chat runs the tools; the router refuses both `tools` and `colibri_tools` in one request). Against a server without these tools, or with none on, it says so and the chat goes on plain.
+
 - **The dashboard** (pushed, live since 2026-11-26): a Tools switch next to Reasoning, shown when the router has tools on; a card per call with its result as plain text (never
   markup); an approval card with the summary, a countdown and Allow / Allow always / Decline; a read-only line in Settings saying what the router allows and that
   it is changed with `coli tools allow`, with no control that changes it. It sends `colibri_tools: true`, or, when the person has ticked fewer groups with the chips beside the Tools switch (Web, Files, Git, Write, those the router has on), the list of the ticked groups. 374 tests, and a headless-browser
@@ -179,5 +185,5 @@ were caught. The dashboard's section: 23 tests of the library, the requests and 
 
 ## Not built
 
-Per-key folders, rate limits or model lists for a key of its own, a `coli chat` that uses these tools, the extension reading `WebFetch` rules for `web_fetch`, a regex search
+Per-key folders, rate limits or model lists for a key of its own, the extension reading `WebFetch` rules for `web_fetch`, a regex search
 (deliberately: a pattern the model writes can hang the router).

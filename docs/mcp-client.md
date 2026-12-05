@@ -10,6 +10,7 @@ coli tools add files --cwd C:\work -- npx -y @modelcontextprotocol/server-filesy
 coli tools add github --url https://api.githubcopilot.com/mcp/ --header "Authorization=Bearer ${GITHUB_TOKEN}"
 coli tools test git              # start it and list its tools
 coli chat --mcp                  # every server in the list;  --mcp git,files  picks some
+                                 # (the router's own tools, run by the router: coli chat --tools, builtin-tools.md)
 ```
 
 Inside the chat, `/tools` lists what the model can use. A tool the server marks **read-only** runs when the model asks; every other call is shown and

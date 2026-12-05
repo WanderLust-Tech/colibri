@@ -50,6 +50,7 @@ the clone that serves port 8000):
 | `context_length` on the model card | `26af52c9` | yes | yes | yes (2026-11-10): `gemma4.exe` and `qwen36.exe` relinked, router restarted |
 | Z-Image-Turbo (text to picture) | `feat/zimage` | yes (`6a506de9`) | yes | yes (2026-11-18), 2.21 |
 | FLUX.2 klein 9B and 4B (text to picture and editing with reference pictures) | local main (2026-12-03) | yes (`0174bb79`) | yes | yes (2026-12-03: text to picture, then editing); both models uninstalled the same day (the user found the pictures mundane), the code stays, 2.45 |
+| `coli chat --tools` (the router runs the tools for the terminal chat; asks before a change; `/tools`) | local `main` (2026-12-05) | no | no | no, 2.61 |
 | The dashboard's tool-group picker (Web, Files, Git, Write chips beside the Tools switch; `colibri_tools` as a list) | `main` (2026-12-05) | yes (`ee7eddf3`) | yes | yes (2026-12-05): `web/dist` rebuilt (backup `dist.prev-groups`), 2.60 |
 | Keys of their own for the router (`coli key`, `api_keys.py`, the dashboard's API keys section; each runs models and uses only the tool groups it was given) | `main` (2026-12-05) | yes (`7ff655c3`) | yes | yes (2026-12-05): `web/dist` rebuilt (backup `dist.prev-keys`), router restarted, 2.59 |
 | The dashboard's JSON chip for JoyCaption captions (`caption.ts`, `CaptionModes`, `streamChat`'s `responseFormat`) | `main` (2026-12-05) | yes (`688e6969`) | yes | yes (2026-12-05): `web/dist` rebuilt in the live clone (backup `dist.prev-json`), 2.58 |
@@ -919,6 +920,17 @@ Responses API to chat completions, which is all Codex speaks; the fork's `coli l
 - **Held**: the tiny oracle's VAE stage on the card agrees with diffusers to 7e-7 (the CPU: 8e-7), the 12 serve tests pass with and without a card, 11 mutations of the device
   decoder caught (the shift, a mid resnet, the mid attention, a shortcut, the SiLU of the last norm, a bias, an up block's resnets, the upsample, the groups, the shortcut's bias,
   the channel order).
+
+### 2.61 `coli chat --tools` (`main`, 2026-12-05; local, not pushed, not deployed)
+
+- **`c/router_tools_cli.py`** (new): `open_session(spec, api, C)` reads `GET /v1/tools` and decides what to send (`true`, or the named groups and tools; refuses unknown names, drops and says what is off at the router, says when nothing is on, when the server has no tools (404) and when the key may not list them (401, 403));
+  `show_event` prints the router's events; `ask` asks about a tool that changes something (**no terminal, end of input and Ctrl-C are a no**); `answer` posts to `/v1/tools/pending`; `list_session` is `/tools`.
+- **`c/coli`**: `chat --tools [GROUPS]`; `chat_stream_round` takes `colibri_tools`, `on_event` and `state` (the router's events arrive as chunks with a `colibri` object and an empty `choices`; the markdown stream is closed and reopened around each, and the text after the last tool call is kept for the history);
+  `chat_router_tools_turn`; `--tools` with `--mcp` is refused (exit 1: the router refuses `tools` and `colibri_tools` together). `--think` and the thinking default are unchanged.
+- **Held**: 16 tests (`tests/test_chat_router_tools.py`: the real command against a scripted router that streams the events and waits for the approval answer; the questions and the answer called directly), **11 of 11 mutants caught** (a typed `y` ignored, no terminal means yes, end of input means yes, `always` not kept, an approval never answered, `allow` dropped, a wrong id,
+  the groups ignored, unknown names accepted, the pre-tool text kept in the history, `colibri_tools` not sent). Live, on the router, with a throwaway key of its own that may use only `files` (removed after): Gemma 4 E2B called `files_list` on an allowed folder and answered; `/tools` listed the three file tools; the key was refused a write tool and the approval route.
+  A list of the policy's folders was never printed, and the small model's count (100) was not checked against the listing.
+- **Not done**: a `--tools-yes`, as `--mcp-yes` exists (a model that can change files without asking is what the approval is for), `coli run --tools`, a picker for the groups while the chat runs.
 
 ### 2.60 The dashboard's tool-group picker (`main`, 2026-12-05; pushed (fork `ee7eddf3`) and deployed: `web/dist` rebuilt in the live clone (backup `web/dist.prev-groups`); the router serves it, no restart)
 

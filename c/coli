@@ -2028,7 +2028,7 @@ def render_gen_stats(st, mode):
 CHAT_COMMANDS = {
     "decide": "a | b | c  System One mode: score the options instead of generating; no options returns to chat",
     "reset": "            start the conversation again",
-    "tools": "            the MCP tools of this session (start the chat with --mcp)",
+    "tools": "            the tools of this session (start the chat with --tools or --mcp)",
     "help":  "            this list",
     "quit":  "            leave (also :q)",
 }
@@ -2186,6 +2186,13 @@ def chat_attached(a, base, model_id):
     w=term_w()-4
     box=None                 # --mcp: the tools of the servers in the list (mcp_cli.py, docs/mcp-client.md)
     session_msgs=[]
+    rtools=None              # --tools: the router's own tools (router_tools_cli.py, docs/builtin-tools.md)
+    if getattr(a,"tools",None) and getattr(a,"mcp",None):
+        print(f"  {C.yel}--tools (the router runs the tools) and --mcp (this chat runs them) cannot be used together: pick one.{C.r}")
+        sys.exit(1)
+    if getattr(a,"tools",None):
+        import router_tools_cli as rt, mcp_cli
+        rtools=rt.open_session(a.tools, mcp_cli.http_api(base, getattr(a,"api_key",None)), C)
     if getattr(a,"mcp",None):
         import mcp_cli, atexit, urllib.parse
         local=(urllib.parse.urlsplit(base).hostname or "") in ("127.0.0.1","localhost","::1","")
@@ -2224,6 +2231,9 @@ def chat_attached(a, base, model_id):
             msgs=list(session_msgs); brio_options=[]
             print(f"  {C.dim}✦ new conversation{C.r}\n"); continue
         if name == "tools":
+            if rtools is not None:
+                import router_tools_cli as rt
+                rt.list_session(rtools, C); continue
             import mcp_cli
             mcp_cli.list_session(box, C); continue
         # ---- modalita System One (/decide) ---------------------------------
@@ -2260,6 +2270,8 @@ def chat_attached(a, base, model_id):
         msgs.append({"role":"user","content":payload})
         if box is not None:
             chat_tools_turn(a, base, model_id, msgs, arch, box); continue
+        if rtools is not None:
+            chat_router_tools_turn(a, base, model_id, msgs, arch, rtools); continue
         # Il livello di ragionamento e' una leva di tempo, non di gusto: su un
         # motore che streamma gli esperti da disco, "max" vuol dire centinaia
         # di token di riflessione prima della prima parola di risposta.
@@ -2352,13 +2364,16 @@ def chat_attached(a, base, model_id):
 class ChatRequestError(Exception):
     """The server refused or could not be reached; the message has been shown."""
 
-def chat_stream_round(a, base, model_id, msgs, arch, tools):
+def chat_stream_round(a, base, model_id, msgs, arch, tools, colibri_tools=None, on_event=None, state=None):
     """One request of a chat turn that has tools: streamed to the screen the way chat_attached shows it (thinking dim, the answer as Markdown), with
-    the `tool_calls` of the answer put together. Returns (text, calls, interrupted, exact_tokens)."""
+    the `tool_calls` of the answer put together. Returns (text, calls, interrupted, exact_tokens).
+    `colibri_tools` (true, or group and tool names) makes the router run the tool loop itself (router_tools_cli.py): what it does arrives as chunks
+    with a `colibri` object, shown by `on_event(object)` between the pieces of text; `state["final"]` is then the text after the last tool call."""
     import urllib.request, urllib.error, mcp_agent
     request={"model":model_id,"messages":msgs,"stream":True,"max_tokens":ngen_for(a,interactive=True),
              "stream_options":{"include_usage":True}}
     if tools: request["tools"]=tools
+    if colibri_tools: request["colibri_tools"]=colibri_tools
     if getattr(a,"effort",None): request["reasoning_effort"]=a.effort
     if getattr(a,"think",None) is not None: request["enable_thinking"]=a.think
     elif arch in CHAT_THINK_OFF: request["enable_thinking"]=False
@@ -2366,7 +2381,7 @@ def chat_stream_round(a, base, model_id, msgs, arch, tools):
                                headers={"Content-Type":"application/json"})
     if a.api_key: req.add_header("Authorization", f"Bearer {a.api_key}")
     sp=Spinner("thinking…"); sp.start()
-    md=MDStream("  "); reply=[]; first=True; interrupted=False; think_open=False; exact=None
+    md=MDStream("  "); reply=[]; segment=[]; first=True; interrupted=False; think_open=False; exact=None
     acc=mcp_agent.Accumulator()
     def begin():
         nonlocal first
@@ -2384,6 +2399,17 @@ def chat_stream_round(a, base, model_id, msgs, arch, tools):
                 except ValueError: continue
                 usage=ev.get("usage")
                 if isinstance(usage,dict) and isinstance(usage.get("completion_tokens"),int): exact=usage["completion_tokens"]
+                ce=ev.get("colibri") if on_event else None
+                if isinstance(ce,dict) and not ev.get("choices"):
+                    begin()
+                    if think_open:
+                        think_open=False
+                        sys.stdout.write(f"{C.r}\n  {C.dgray}└─{C.r}\n")
+                    md.close()
+                    if ce.get("event")=="tool_call": segment.clear()
+                    on_event(ce)
+                    md=MDStream("  ")
+                    continue
                 for ch in ev.get("choices",[]):
                     d=ch.get("delta",{})
                     if d.get("tool_calls"): acc.feed(d["tool_calls"])
@@ -2401,7 +2427,7 @@ def chat_stream_round(a, base, model_id, msgs, arch, tools):
                         think_open=False
                         sys.stdout.write(f"{C.r}\n  {C.dgray}└─{C.r}\n")
                     begin()
-                    md.feed(txt); reply.append(txt)
+                    md.feed(txt); reply.append(txt); segment.append(txt)
     except KeyboardInterrupt:
         interrupted=True
     except urllib.error.HTTPError as e:
@@ -2414,7 +2440,30 @@ def chat_stream_round(a, base, model_id, msgs, arch, tools):
         sp.stop(); print(f"\n  {C.yel}[server unreachable: {e}]{C.r}"); raise ChatRequestError()
     if think_open: sys.stdout.write(f"{C.r}\n  {C.dgray}└─{C.r}\n")
     md.close(); sp.stop()
+    if state is not None: state["final"]="".join(segment)
     return "".join(reply), ([] if interrupted else acc.result()), interrupted, exact
+
+def chat_router_tools_turn(a, base, model_id, msgs, arch, session):
+    """One question of a chat with the router's own tools (`coli chat --tools`, router_tools_cli.py): the router runs the loop and streams what it does; a tool
+    that changes something waits for a person, who is asked here. `msgs` ends with the user's message; a request that fails drops the turn."""
+    import router_tools_cli as rt
+    start=len(msgs)-1
+    t0=time.time(); state={}
+    def on_event(ce):
+        if rt.show_event(ce, C):
+            allow,always=rt.ask(ce, C)
+            rt.answer(base, a.api_key, ce.get("id"), allow, always, C)
+    try:
+        text,_,interrupted,tokens=chat_stream_round(a, base, model_id, msgs, arch, None, colibri_tools=session["value"], on_event=on_event, state=state)
+    except ChatRequestError:
+        del msgs[start:]                           # the turn is dropped, as a refused plain request is
+        return
+    final=state.get("final") if state.get("final") is not None else text
+    if final.strip(): msgs.append({"role":"assistant","content":final})
+    else: del msgs[start:]                         # an empty answer does not stay in the history
+    el=time.time()-t0
+    footer=render_gen_stats(gen_stats(text, el, tokens if isinstance(tokens,int) else None, interrupted), chat_stats_mode(a))
+    print(f"\r  {C.dgray}└─ {footer}{C.r}\n" if footer else "")
 
 def chat_tools_turn(a, base, model_id, msgs, arch, box):
     """One question of a chat with tools (mcp_agent.run_turn): the model answers, asks for tools, they run (the ones not marked read-only after a
@@ -5082,6 +5131,9 @@ def main():
     pc.add_argument("--mcp", nargs="?", const="*", default=None, metavar="SERVERS",
                     help="let the model use the tools of the MCP servers in the list (coli tools): all of them, or the named ones (--mcp git,web). "
                          "Tools that are not marked read-only ask first. See docs/mcp-client.md")
+    pc.add_argument("--tools", nargs="?", const="*", default=None, metavar="GROUPS",
+                    help="let the model use the router's own tools (fetch web pages, read files and git repositories, change files after you say yes; docs/builtin-tools.md): "
+                         "all that are on, or the named groups or tools (--tools web,git). The router runs them, inside the folders its policy allows; not together with --mcp")
     pc.add_argument("--mcp-yes", action="store_true", help="with --mcp: run every tool call without asking (the model can then change things on this PC)")
     pc.add_argument("--api-key", default=os.environ.get("COLI_API_KEY"))
     pc.add_argument("--stats", choices=list(CHAT_STATS_MODES), default=None,
