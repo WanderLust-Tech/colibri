@@ -103,7 +103,6 @@ static size_t qic_block_bytes(DitBlock *B) {
  * blocks the device keeps (all, or what its free memory holds after a 1024x1024 step's
  * buffers, a prompt of 256 tokens' keys and values and COLI_VK_TIER_RESERVE_GB). */
 static void qic_plan(Dit *d) {
-    vkc_gemm_tt(2);   /* a step's GEMMs have thousands of rows: two token tiles a workgroup run them 10-14% faster than four on 32-wide subgroups (vk_chain.h) */
     g_qic_on = vkc_init() && coli_vk_chain_decide("qwenimage", -1, COLI_VK_CHAIN_ON) == COLI_VK_CHAIN_ON;
     int L = d->layers, R = L;
     size_t block = qic_block_bytes(&d->B[0]), avail = 0;

@@ -97,7 +97,6 @@ static void fc_single_mats(SBlock *B, Lin **m) {
 /* When the weights load: whether the chain runs, and whether the device's memory holds every block and a step. */
 static void fc_plan(Dit *d) {
     g_fc.planned = 1;
-    vkc_gemm_tt(2);   /* a step's GEMMs have thousands of rows: two token tiles a workgroup run them 10-14% faster than four on 32-wide subgroups (vk_chain.h) */
     g_fc.on = vkc_init() && coli_vk_chain_decide("flux2", -1, COLI_VK_CHAIN_ON) == COLI_VK_CHAIN_ON;
     if (g_fc.on <= 0 || !coli_vk_dense()) { g_fc.on = 0; return; }
     size_t blocks = 0, D = d->dim, I = d->inner, N = 512 + 4096 + 256;

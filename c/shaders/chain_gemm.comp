@@ -11,6 +11,10 @@
 // per-subgroup patch, so rows past S are never written.
 // Unlike qmatmul_coop.comp (x split into hi and lo, two products), x is rounded to f16
 // once: half the multiplies, f16 inputs (as a GEMV over f16 activations would).
+// Each subgroup owns a tile of QO output tiles x QT token tiles of the block (see main): by
+// default 8 / subgroups output tiles x every token tile; QO = 2 on 8 subgroups is 2 x TT/2,
+// every A and B tile loaded from shared memory feeding two multiplies (4 loads for 4 at TT = 4,
+// where the default's 5 for 4 are what held the diffusion steps' GEMMs to a third of the peak).
 // Grid: x = blocks of 16*TT rows, y = blocks of 128 outputs.
 // Host gates: I % 64 == 0, O % 128 == 0, rowWords % 4 == 0, fmt 4: gs % 8 == 0.
 #extension GL_KHR_cooperative_matrix : require
@@ -20,6 +24,7 @@
 #extension GL_KHR_shader_subgroup_basic : require
 layout(local_size_x = 256) in;
 layout(constant_id = 0) const uint TT = 4;          // 16-row token tiles per workgroup
+layout(constant_id = 1) const uint QO = 0;          // output tiles per subgroup: 0 = 8 / subgroups, else 1 or 2 (2 needs 8 subgroups)
 
 layout(std430, binding = 0) readonly buffer X  { float x[]; };
 layout(std430, binding = 1) readonly buffer W  { uint  wg[]; };
@@ -117,7 +122,14 @@ void main() {
     uint tid = gl_LocalInvocationID.x;
     uint nsg = gl_NumSubgroups, sgi = gl_SubgroupID;
     uint K = uint(p.I), S = uint(p.S);
-    uint nq = (8u + nsg - 1u) / nsg;   // output tiles per subgroup: 2 (wave64) or 1 (wave32)
+    // The subgroups are GO groups over the 8 output tiles (nq tiles each, q = go + qi*GO) times GT
+    // groups over the TT token tiles (QT each, t = tb + t'): nq = QO, or by default (QO 0) 2 (wave64)
+    // or 1 (wave32) with every token tile; QO = 2 on 8 subgroups is a 32x(16 TT/2) tile of the
+    // block a subgroup, its A and B loads shared over more multiplies (host: nsg == 8, TT % 2 == 0).
+    uint nq = QO != 0u ? QO : (8u + nsg - 1u) / nsg;
+    uint GO = 8u / nq, GT = QO != 0u ? max(nsg / GO, 1u) : 1u;   // (QO 0: as before, a subgroup past the 8th idles)
+    uint go = QO != 0u ? sgi % GO : sgi, gt = (sgi / GO) % GT;
+    uint QT = TT / GT, tb = gt * QT;
 
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> G[MAXQ * TT];
     [[unroll]] for (uint t = 0u; t < MAXQ * TT; t++) {
@@ -133,13 +145,18 @@ void main() {
         bool nxt = k0 + 64u < K;                       // workgroup-uniform
         if (nxt) fetch_raw(s0, o0, k0 + 64u, tid);     // in flight during the multiply below
         [[unroll]] for (uint kt = 0u; kt < 4u; kt++) {
-            [[unroll]] for (uint t = 0u; t < TT; t++)
-                coopMatLoad(A[t], sx, (t * 4u + kt) * 32u, 2u, gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for (uint t = 0u; t < TT; t++) {
+                if (t >= QT) break;
+                coopMatLoad(A[t], sx, ((tb + t) * 4u + kt) * 32u, 2u, gl_CooperativeMatrixLayoutRowMajor);
+            }
             [[unroll]] for (uint qi = 0u; qi < MAXQ; qi++) {
-                uint q = sgi + qi * nsg;                   // subgroup-uniform
+                uint q = go + qi * GO;                     // subgroup-uniform
                 if (qi >= nq || q >= 8u) break;
                 coopMatLoad(B, sg, (q * 4u + kt) * 32u, 2u, gl_CooperativeMatrixLayoutColumnMajor);
-                [[unroll]] for (uint t = 0u; t < TT; t++) G[qi * TT + t] = coopMatMulAdd(A[t], B, G[qi * TT + t]);
+                [[unroll]] for (uint t = 0u; t < TT; t++) {
+                    if (t >= QT) break;
+                    G[qi * TT + t] = coopMatMulAdd(A[t], B, G[qi * TT + t]);
+                }
             }
         }
         barrier();
@@ -149,10 +166,11 @@ void main() {
     uint lane = gl_SubgroupInvocationID, sgsz = gl_SubgroupSize;
     [[unroll]] for (uint qi = 0u; qi < MAXQ; qi++) {
         if (qi >= nq) break;
-        uint q = sgi + qi * nsg;
+        uint q = go + qi * GO;
         if (q >= 8u) break;
         [[unroll]] for (uint t = 0u; t < TT; t++) {
-            uint r0 = s0 + t * 16u;
+            if (t >= QT) break;
+            uint r0 = s0 + (tb + t) * 16u;
             if (r0 >= S) continue;                         // subgroup-uniform
             if (r0 + 16u <= S) {
                 coopMatStore(G[qi * TT + t], y, r0 * uint(p.O) + o0 + q * 16u, uint(p.O), gl_CooperativeMatrixLayoutRowMajor);

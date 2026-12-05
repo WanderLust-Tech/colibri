@@ -157,7 +157,7 @@ typedef struct {
     VkPipeline attn_h, adec_h; int attn_h_tried, adec_h_tried;   /* chain_attn and chain_attn_dec over a float16 cache (KV16) */
     VkShaderModule mod_mdec; VkPipeline mdec; int mdec_tried;   /* chain_mla_dec.comp (the same scratch) */
     /* chain_gemm.comp: int8/int4 prompt GEMMs, x rounded to f16 once (COLI_VK_CHAIN_GEMM) */
-    VkShaderModule mod_tg; VkPipeline tg; VkPipeline tgp[9]; int tg_req;   /* tgp[tt]: chain_gemm at tt token tiles of 16 rows a workgroup, made on first use; tg is tt = 4 */
+    VkShaderModule mod_tg; VkPipeline tg; VkPipeline tgp[9], tgq[9]; int tg_req, qo_req;   /* tgp[tt]: chain_gemm at tt token tiles of 16 rows a workgroup, made on first use; tg is tt = 4 */
     VkShaderModule mmod[PM_N]; VkPipeline mpipe[PM_N]; int mla_ok;   /* chain_mla, chain_hgemv, chain_dsa */
     /* chain_attn_flash.comp: the attention core on the matrix units for prompt chunks,
      * one pipeline per (head dim, query heads per kv head) */
@@ -491,11 +491,22 @@ static VkPipeline coop_pipe(VkShaderModule m, const VkSpecializationInfo *si) {
     return p;
 }
 /* chain_gemm.comp at tt token tiles of 16 rows a workgroup (its constant 0), or VK_NULL_HANDLE */
-static VkPipeline tg_make(int tt) {
-    int32_t v = tt;
-    VkSpecializationMapEntry me = {0, 0, 4};
-    VkSpecializationInfo si = {1, &me, 4, &v};
+static VkPipeline tg_make(int tt, int qo) {
+    int32_t v[2] = {tt, qo};
+    VkSpecializationMapEntry me[2] = {{0, 0, 4}, {1, 4, 4}};
+    VkSpecializationInfo si = {2, me, 8, v};
     return KC.mod_tg ? coop_pipe(KC.mod_tg, &si) : VK_NULL_HANDLE;
+}
+/* The output tiles each subgroup of chain_gemm.comp owns (its constant 1): 2 = the register-blocked tile, a subgroup's 32 outputs x (TT / 2) token
+ * tiles with every A and B tile loaded from shared memory feeding two multiplies (needs the 8 subgroups of 32 NVIDIA's cooperative matrices run;
+ * Z-Image's step 0.77 to 0.68 s, Qwen-Image's 0.85 to 0.73, Qwen3-Coder's prompt 4 to 6% faster, Gemma 4 the same), 0 = 8 / subgroups output
+ * tiles, the tile every other device still runs. COLI_VK_CHAIN_GEMM_QO=0 or 2 overrides, then vkc_gemm_qo, else 2 where it applies. */
+static int tg_qo(void) {
+    static int env = -1;
+    if (env < 0) { const char *e = getenv("COLI_VK_CHAIN_GEMM_QO"); env = e && *e == '0' ? 0 : e && *e == '2' ? 2 : -1; }
+    if (KC.core.coop_sg != 32) return 0;
+    if (env >= 0) return env;
+    return KC.qo_req == 1 ? 0 : 2;
 }
 /* The token tiles of the prompt GEMM's workgroup: COLI_VK_CHAIN_GEMM_TT (2, 4 or 8, any device) or what the engine asked for with vkc_gemm_tt
  * (32-wide subgroups only: it is measured there), else 4 */
@@ -509,6 +520,7 @@ static int tg_tt(void) {
     return (v == 2 || v == 4 || v == 8) && KC.core.coop_sg == 32 ? v : 4;
 }
 void vkc_gemm_tt(int tt) { KC.tg_req = tt; }
+void vkc_gemm_qo(int qo) { KC.qo_req = qo == 0 ? 1 : qo == 2 ? 2 : 0; }
 /* COLI_VK_<name>=0 keeps a family of matrix-unit shaders off */
 static int coop_on(const char *env) {
     const char *e = getenv(env);
@@ -718,7 +730,7 @@ int vkc_init(void) {
         const char *e = getenv("COLI_VK_CHAIN_GEMM");
         if ((KC.core.coop_sg == 64 || KC.core.coop_sg == 32) && !(e && *e == '0') &&
             (KC.mod_tg = load_module(KC.core.spv_path, "chain_gemm.spv"))) {
-            KC.tg = tg_make(4);
+            KC.tg = tg_make(4, 0);
             KC.tgp[4] = KC.tg;
         }
     }
@@ -1601,7 +1613,9 @@ static int matmul_aligned(const ColiVkTensorInfo *ti, VkcBuf *x, size_t xb, VkcB
     else if (path >= 0 && KC.tg && !ti->wide && (ti->fmt == 1 || ti->fmt == 2 || (ti->fmt == 4 && ti->gs >= 8 && ti->gs % 8 == 0)) &&
              ti->I % 64 == 0 && ti->O % 128 == 0 && ti->rowWords % 4 == 0) {
         int tt = tg_tt();
-        VkPipeline tp = KC.tgp[tt] ? KC.tgp[tt] : (KC.tgp[tt] = tg_make(tt));
+        int qo = tg_qo();
+        VkPipeline *tpp = qo ? &KC.tgq[tt] : &KC.tgp[tt];
+        VkPipeline tp = *tpp ? *tpp : (*tpp = tg_make(tt, qo));
         if (!tp) { tt = 4; tp = KC.tg; }
         ok = record(tp, bd, 4, &pc, sizeof pc, (uint32_t)((S + 16 * tt - 1) / (16 * tt)), (uint32_t)(ti->O / 128), 1);
         KC.st.tile_gemms += ok;
@@ -4145,7 +4159,7 @@ void vkc_shutdown(void) {
         if (KC.mmod[i]) vkDestroyShaderModule(KC.dev, KC.mmod[i], NULL);
     }
     for (int i = 0; i < KC.ngemm; i++) vkDestroyPipeline(KC.dev, KC.gemm[i], NULL);
-    for (int i = 0; i < 9; i++) if (KC.tgp[i]) vkDestroyPipeline(KC.dev, KC.tgp[i], NULL);   /* tgp[4] is tg */
+    for (int i = 0; i < 9; i++) { if (KC.tgp[i]) vkDestroyPipeline(KC.dev, KC.tgp[i], NULL); if (KC.tgq[i]) vkDestroyPipeline(KC.dev, KC.tgq[i], NULL); }   /* tgp[4] is tg */
     if (KC.mod_tg) vkDestroyShaderModule(KC.dev, KC.mod_tg, NULL);
     for (int i = 0; i < KC.ndnrec; i++) vkDestroyPipeline(KC.dev, KC.dnrec[i], NULL);
     for (int i = 0; i < KC.ndnrr; i++) if (KC.dnrr[i]) vkDestroyPipeline(KC.dev, KC.dnrr[i], NULL);

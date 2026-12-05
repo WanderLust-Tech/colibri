@@ -4658,15 +4658,23 @@ int main(int argc, char **argv) {
         }
         /* vkc_gemm_tt: 2 and 8 token tiles a workgroup (on 32-wide subgroups; elsewhere the call keeps four), row counts that leave partial blocks
          * at each, and the values the shader cannot take (1, 3, 5, 6, 7, 9, -1) leave it at four */
-        const int tts[9] = {2, 8, 1, 3, 5, 6, 7, 9, -1};
-        for (int ti = 0; ti < 9; ti++) {
-            vkc_gemm_tt(tts[ti]);
-            for (int k = 0; k < 2; k++) {
-                test_matmul(fmts[k], 70, 512, 384, 64, 128);
-                test_matmul(fmts[k], 130, 192, 256, 0, 0);
-                test_matmul(fmts[k], 33, 256, 128, 0, 0);
+        const int tts[10] = {2, 8, 4, 1, 3, 5, 6, 7, 9, -1};
+        /* and each of those at both tiles of a subgroup, vkc_gemm_qo: 0 the old (all token tiles of 8 / subgroups output tiles), 2 the register-blocked
+         * (32 outputs x TT / 2 token tiles; the default on 32-wide subgroups), row counts of one tile, a part of one, and past a block of every TT */
+        for (int qo = 0; qo <= 2; qo += 2) {
+            vkc_gemm_qo(qo);
+            for (int ti = 0; ti < 10; ti++) {
+                vkc_gemm_tt(tts[ti]);
+                for (int k = 0; k < 2; k++) {
+                    test_matmul(fmts[k], 70, 512, 384, 64, 128);
+                    test_matmul(fmts[k], 130, 192, 256, 0, 0);
+                    test_matmul(fmts[k], 33, 256, 128, 0, 0);
+                    test_matmul(fmts[k], 17, 128, 128, 0, 0);
+                    test_matmul(fmts[k], 200, 256, 256, 0, 0);
+                }
             }
         }
+        vkc_gemm_qo(-1);
         vkc_gemm_tt(0);
         g_mm_tol = 2e-4;
         VkcStats s1; vkc_stats(&s1);

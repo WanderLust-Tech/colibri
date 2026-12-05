@@ -65,7 +65,6 @@ static void zic_block_mats(ZBlock *B, Lin **m) {
 /* When the weights load: whether the chain runs, and whether the device's memory holds every block (the int8 DiT is 6 GB,
  * and a step's buffers come on top). A device that does not hold them leaves the per-matrix path alone. */
 static void zic_plan(Dit *d) {
-    vkc_gemm_tt(2);   /* a step's GEMMs have thousands of rows: two token tiles a workgroup run them 10-14% faster than four on 32-wide subgroups (vk_chain.h) */
     g_zic_on = vkc_init() && coli_vk_chain_decide("zimage", -1, COLI_VK_CHAIN_ON) == COLI_VK_CHAIN_ON;
     g_zic.planned = 1;
     if (g_zic_on <= 0 || !coli_vk_dense()) { g_zic_on = 0; return; }

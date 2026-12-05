@@ -5,6 +5,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Diffusion steps and long prompts: a register-blocked int8 GEMM
+
+On a 32-wide-subgroup device (NVIDIA) each subgroup of the int8/int4 prompt GEMM now owns 32 outputs x half the workgroup's token tiles instead of 16 outputs x all of them
+(`chain_gemm.comp` constant `QO`, `COLI_VK_CHAIN_GEMM_QO`, `vkc_gemm_qo`), so each A or B tile loaded from shared memory feeds two multiplies: Z-Image's step goes 0.77 s to 0.68 s,
+Qwen-Image's denoise 6.8 s to 5.8 s, Qwen3-Coder's long prompts get 4 to 6% faster, Gemma 4 is unchanged; the pictures are bit for bit the same. The diffusion engines no longer ask for two token tiles (four is the best with this tile).
+[docs/fork-changes.md](docs/fork-changes.md) 2.57
+
 ### Diffusion steps: a better tile for the int8 GEMM, and the profile of a step
 
 The Z-Image and Qwen-Image chains now print the chain profile (`COLI_VK_CHAIN_PROF=1` or `2`), which shows a 1024x1024 step is 78% int8 GEMM, 15% attention. The GEMM's workgroup takes two 16-row token tiles instead of four

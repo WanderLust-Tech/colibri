@@ -103,10 +103,14 @@ int  vkc_finish(void);        /* wait for every submitted frame */
  * frame a forward, n sends every n layers. */
 int  vkc_split_layers(void);
 /* Token tiles (16 rows each) of a workgroup of the int8/int4 prompt GEMM (chain_gemm.comp): 2, 4 or 8 (the shader's staging takes only these),
- * on a device with 32-wide subgroups (NVIDIA); 0 = the default, 4. The diffusion engines ask for 2, where their steps' GEMMs (thousands of rows) run
- * 10 to 14% faster (RTX 5090, Z-Image and Qwen-Image, 512 to 1024 pixels); the sums of an output are in the same order at any tile count.
- * COLI_VK_CHAIN_GEMM_TT=n overrides it on any device. */
+ * on a device with 32-wide subgroups (NVIDIA); 0 = the default, 4 (what the register-blocked tile below runs best at: 2 and 8 were slower). 2 alone
+ * (a 32-wide device without that tile) was 10 to 14% faster than 4 for the diffusion steps; the sums of an output are in the same order at any tile
+ * count. COLI_VK_CHAIN_GEMM_TT=n overrides it on any device. No engine asks for a count now; tests do. */
 void vkc_gemm_tt(int tt);
+/* Output tiles of 16 each subgroup of that GEMM owns: 2 = the register-blocked tile (on 32-wide subgroups only, the default there: Z-Image's and
+ * Qwen-Image's steps 12 to 14% faster than the best of the old tile, bit for bit the same pictures), 0 = the old tile (8 / subgroups), -1 = back to
+ * the default. COLI_VK_CHAIN_GEMM_QO=0 or 2 overrides it. */
+void vkc_gemm_qo(int qo);
 int  vkc_layer_recorded(int *layers);
 
 /* transfers, recorded into the open frame (offsets and counts in floats) */
