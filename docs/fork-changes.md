@@ -50,7 +50,7 @@ the clone that serves port 8000):
 | `context_length` on the model card | `26af52c9` | yes | yes | yes (2026-11-10): `gemma4.exe` and `qwen36.exe` relinked, router restarted |
 | Z-Image-Turbo (text to picture) | `feat/zimage` | yes (`6a506de9`) | yes | yes (2026-11-18), 2.21 |
 | FLUX.2 klein 9B and 4B (text to picture and editing with reference pictures) | local main (2026-12-03) | yes (`0174bb79`) | yes | yes (2026-12-03: text to picture, then editing); both models uninstalled the same day (the user found the pictures mundane), the code stays, 2.45 |
-| Qwen-Image's vision-tower mergers on the chain (`qvt_merge_dev`; the encoder LayerNorm up to 4608 wide); a warm tower 0.55 s to 0.41 s | local `main` (2026-12-05) | no | no | no, 2.63 |
+| Qwen-Image's vision-tower mergers on the chain (`qvt_merge_dev`; the encoder LayerNorm up to 4608 wide); a warm tower 0.55 s to 0.41 s | `main` (2026-12-05) | yes (`06624797`) | yes | yes (2026-12-05): `qwenimage.exe` and `vk_chain.o` rebuilt (backups `.prev-merge`), router restarted, 2.63 |
 | `coli run --tools` (one question to a router, the answer alone on stdout, the trace on stderr) | `main` (2026-12-05) | yes (`f36143d6`) | yes | yes (2026-12-05): live clone fast-forwarded, no build or restart, 2.62 |
 | `coli chat --tools` (the router runs the tools for the terminal chat; asks before a change; `/tools`) | `main` (2026-12-05) | yes (`1e60f746`) | yes | yes (2026-12-05): live clone fast-forwarded, no build or restart, 2.61 |
 | The dashboard's tool-group picker (Web, Files, Git, Write chips beside the Tools switch; `colibri_tools` as a list) | `main` (2026-12-05) | yes (`ee7eddf3`) | yes | yes (2026-12-05): `web/dist` rebuilt (backup `dist.prev-groups`), 2.60 |
@@ -923,7 +923,7 @@ Responses API to chat completions, which is all Codex speaks; the fork's `coli l
   decoder caught (the shift, a mid resnet, the mid attention, a shortcut, the SiLU of the last norm, a bias, an up block's resnets, the upsample, the groups, the shortcut's bias,
   the channel order).
 
-### 2.63 Qwen-Image's vision-tower mergers on the chain (`main`, 2026-12-05; local, not pushed, not deployed)
+### 2.63 Qwen-Image's vision-tower mergers on the chain (`main`, 2026-12-05; pushed (fork `06624797`) and deployed: `qwenimage.exe` and `vk_chain.o` rebuilt in the live clone (backups `.prev-merge`), the new `chain_enc.spv` came with the pull, router restarted; through the router a warm 768x768 edit 5.8 s, its encode 1.73 s; JoyCaption and the ASR encoder, which share the shader, checked)
 
 - **`chain_enc.comp` mode 0 (LayerNorm)** now holds `NK = 18` values a thread (256 threads: rows up to **4608**, 4096 before); `vkc_enc_norm` accepts `D <= 4608` (4609 is refused). The deepstack mergers normalise four 1152-wide patches at once. Every other user of the op (Laya, GLiNER2.5 Decide, JoyCaption's SigLIP, the ASR encoder, FLUX.2) runs the same arithmetic with two more values a thread that nothing fills.
 - **`qvt_merge_dev`** (`qwenimage_chain.h`): merger j on the tower's own `x`: n patches are in merge-block order, so four adjacent patches are already one row of `W = 4 hidden` values (no copy); LayerNorm (the deepstack form over `W`; the final merger normalises each patch over `hidden` first), fc1, the exact GELU (`VKC_ENC_ACT_GELU`),
