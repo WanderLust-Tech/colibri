@@ -210,6 +210,7 @@ const zhTW: Record<string, string> = {
   "caption.length.words": "依字數",
   "caption.json": "JSON",
   "caption.jsonHelp": "以 JSON 物件回答，包含描述、氛圍與標籤：模型必須遵守此格式",
+  "caption.jsonThinking": "JSON 開啟時關閉：引擎在思考開啟時不接受語法限制",
   "tools.cardLabel": "工具 {{name}}",
   "tools.state.running": "執行中",
   "tools.state.ok": "完成",

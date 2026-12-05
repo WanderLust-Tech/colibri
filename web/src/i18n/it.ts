@@ -462,6 +462,7 @@ const it: Record<string, string> = {
   "caption.length.words": "Numero di parole",
   "caption.json": "JSON",
   "caption.jsonHelp": "Rispondi come oggetto JSON con didascalia, atmosfera e tag: il modello è vincolato a questa forma",
+  "caption.jsonThinking": "Spento finché il chip JSON è attivo: il motore non accetta una grammatica con il ragionamento attivo",
   "tools.cardLabel": "Strumento {{name}}",
   "tools.state.running": "in corso",
   "tools.state.ok": "fatto",

@@ -926,6 +926,9 @@ Responses API to chat completions, which is all Codex speaks; the fork's `coli l
   (the engine answers 400 to a grammar with thinking on). Six locales.
 - **Held**: 2 new tests of the prompt and the schema, 1 of the request body (the field is sent only when asked for), 425 web tests passing, `tsc -b` clean. A real request with a picture through the live router, the dashboard's exact body: 21.6 s with the model
   loading, valid JSON with the three keys and nothing else.
+- **Seen in a browser** (2026-12-05, after the deploy): `web/tests/caption_ui.py` (new, 15 checks, Edge through `CHROME_PATH`, a fixture gateway that keeps the request): the row only for JoyCaption, the chip off to begin with, the sentence added and
+  taken out, the request's schema, thinking off, the picture, the chip remembered across a reload, no `response_format` with it off; screenshots in both themes look right. It showed that a Reasoning chip left on would be
+  overridden silently, so the Reasoning chip now shows off and disabled while the JSON chip is on (`caption.jsonThinking`). `features_ui.py` expected 7 Settings pages and the router has 8 since Voices: fixed (not from this change).
 
 ### 2.57 The register-blocked int8 GEMM (`main`, 2026-12-05; pushed (fork `b9accc9d`) and deployed: `zimage.exe` and `qwenimage.exe` rebuilt, then `qwen36.exe` and `gemma4.exe` too (backups `.prev-qo`), router restarted; a warm 1024x1024 Z-Image render through the router 6.8 s)
 

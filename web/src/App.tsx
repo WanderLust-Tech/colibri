@@ -970,7 +970,8 @@ export default function App() {
                 onChange={e => { void attach(e.target.files); e.target.value = "" }} />
               <button type="button" className="attach-chip" aria-label={t("ui.attachImage")} title={t("ui.attachImage")}
                 onClick={() => fileRef.current?.click()}><ImagePlus /></button>
-              <button type="button" className="reasoning-chip" aria-pressed={thinking} onClick={() => setThinking(value => !value)}><BrainCircuit />{t("sidebar.reasoning")}</button>
+              <button type="button" className="reasoning-chip" aria-pressed={thinking && !captionJsonActive} disabled={captionJsonActive}
+                title={captionJsonActive ? t("caption.jsonThinking") : undefined} onClick={() => setThinking(value => !value)}><BrainCircuit />{t("sidebar.reasoning")}</button>
               {toolsAvailable && <button type="button" className="reasoning-chip" aria-pressed={toolsOn} title={t("tools.chipHelp")} onClick={() => setToolsOn(value => !value)}><Wrench />{t("tools.chip")}</button>}
               {voice.available && <VoiceControls state={voice.state} level={voice.level} replies={speakReplies} onReplies={() => { setSpeakReplies((value) => !value); voice.stopSpeaking() }}
                 handsFree={handsFree} onHandsFree={() => { if (handsFree) { setHandsFree(false); voice.cancel() } else { setHandsFree(true); if (voice.state === "idle" && !loading) void voice.listen() } }}

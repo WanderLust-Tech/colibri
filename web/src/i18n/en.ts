@@ -748,6 +748,7 @@ const en: Record<string, string> = {
   "caption.length.words": "Word count",
   "caption.json": "JSON",
   "caption.jsonHelp": "Answer as a JSON object with a caption, a mood and tags: the model is held to that shape",
+  "caption.jsonThinking": "Off while the JSON chip is on: the engine does not take a grammar with thinking on",
   "tools.cardLabel": "Tool {{name}}",
   "tools.state.running": "running",
   "tools.state.ok": "done",

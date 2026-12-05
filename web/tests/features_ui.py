@@ -80,12 +80,12 @@ with sync_playwright() as p:
         page.get_by_role("button", name="Settings", exact=True).click()
         expect(page.locator(".settings-tabs button").first).to_be_visible()
         if name != "older server":
-            expect(page.locator(".settings-tabs button")).to_have_count(4 if name == "coli serve" else 7, timeout=10000)
+            expect(page.locator(".settings-tabs button")).to_have_count(4 if name == "coli serve" else 8, timeout=10000)
         seen[name] = tabs(page)
 
-    check("a server that sends no feature list keeps every page", len(seen["older server"]) == 7, str(seen["older server"]))
+    check("a server that sends no feature list keeps every page", len(seen["older server"]) == 8, str(seen["older server"]))
     check("coli serve hides Presets, Requests and Log", seen["coli serve"] == ["General", "Model", "Connection", "System"], str(seen["coli serve"]))
-    check("coli router has them all", len(seen["coli router"]) == 7, str(seen["coli router"]))
+    check("coli router has them all", len(seen["coli router"]) == 8, str(seen["coli router"]))
     check("a router without a request log or presets file keeps those pages (they say how to turn them on)",
           "Requests" in seen["coli router"] and "Presets" in seen["coli router"])
 

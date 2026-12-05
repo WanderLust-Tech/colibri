@@ -332,6 +332,7 @@ const id: Record<string, string> = {
   "caption.length.words": "Jumlah kata",
   "caption.json": "JSON",
   "caption.jsonHelp": "Jawab sebagai objek JSON berisi keterangan, suasana, dan tag: model dipaksa mengikuti bentuk ini",
+  "caption.jsonThinking": "Mati selama chip JSON menyala: mesin tidak menerima tata bahasa saat berpikir menyala",
   "tools.cardLabel": "Alat {{name}}",
   "tools.state.running": "berjalan",
   "tools.state.ok": "selesai",

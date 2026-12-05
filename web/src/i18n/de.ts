@@ -317,6 +317,7 @@ const de: Record<string, string> = {
   "caption.length.words": "Wortanzahl",
   "caption.json": "JSON",
   "caption.jsonHelp": "Als JSON-Objekt mit Beschreibung, Stimmung und Tags antworten: das Modell hält sich zwingend an diese Form",
+  "caption.jsonThinking": "Aus, solange der JSON-Chip an ist: die Engine nimmt keine Grammatik bei eingeschaltetem Denken",
   "tools.cardLabel": "Werkzeug {{name}}",
   "tools.state.running": "läuft",
   "tools.state.ok": "fertig",
