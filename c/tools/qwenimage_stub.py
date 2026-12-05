@@ -34,6 +34,8 @@ Knobs (environment), all optional:
     QWENIMAGE_STUB_PREVIEW     0 never sends PREVIEW even when asked (default 1)
     QWENIMAGE_STUB_MULTIPLE    the side multiple READY advertises (default 32)
     QWENIMAGE_STUB_EDIT        0 reports no editing in READY and refuses pictures (default 1)
+    QWENIMAGE_STUB_SHIFT       1 reports a time shift in READY (`shift`: {default 3, min 1, max 10}, like Z-Image's engine), takes `shift` in GEN,
+                               draws a different picture for a different value and says the one used in IMAGE (default 0: no shift, like Qwen-Image)
 Prompts containing __stub_error__ get an ERROR, __stub_crash__ kills the
 process in the middle of denoising, __stub_garbage__ writes a stray stdout line
 first: the three failure shapes a front end has to survive.
@@ -215,6 +217,13 @@ def check(request, info):
     seed = request.get("seed", 0)
     if isinstance(seed, bool) or not isinstance(seed, int) or seed < 0:
         return "seed must be a non-negative integer"
+    if "shift" in request:
+        limits = info.get("shift")
+        shift = request["shift"]
+        if not limits:
+            return "this model has no time shift"
+        if isinstance(shift, bool) or not isinstance(shift, (int, float)) or not limits["min"] <= shift <= limits["max"]:
+            return f"shift must be between {limits['min']:g} and {limits['max']:g} (got {shift})"
     return None
 
 
@@ -276,6 +285,8 @@ def serve(args):
     info = dict(DEFAULTS)
     if os.environ.get("QWENIMAGE_STUB_EDIT", "1") != "0":
         info.update(EDIT_INFO)
+    if os.environ.get("QWENIMAGE_STUB_SHIFT", "0") == "1":
+        info["shift"] = {"default": 3, "min": 1, "max": 10}
     try:
         info["multiple"] = max(1, int(os.environ.get("QWENIMAGE_STUB_MULTIPLE", info["multiple"])))
     except ValueError:
@@ -344,6 +355,9 @@ def serve(args):
             height = body.get("height", info["default_height"])
         steps = body.get("steps", info["default_steps"])
         seed = body.get("seed", 0)
+        shift = body.get("shift", info["shift"]["default"] if info.get("shift") else None)
+        if shift is not None and shift != (info.get("shift") or {}).get("default"):
+            prompt = f"{prompt}\0shift\0{shift}"          # a different shift draws a different picture
         want_preview = bool(body.get("preview")) and os.environ.get("QWENIMAGE_STUB_PREVIEW", "1") != "0"
         delay = env_float("QWENIMAGE_STUB_DELAY", 0.15)
         if "__stub_garbage__" in prompt:
@@ -414,6 +428,7 @@ def serve(args):
         t_decode = time.monotonic() - t1
         wire.line("IMAGE", {"id": rid, "width": width, "height": height, "channels": 4,
                             "bytes": len(rgba), "seed": seed, "steps": steps,
+                            **({"shift": shift} if shift is not None else {}),
                             "timings": {"encode": round(t_encode, 3),
                                         "denoise": round(t_denoise, 3),
                                         "decode": round(t_decode, 3)}}, rgba)

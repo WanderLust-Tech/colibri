@@ -152,7 +152,8 @@ This is what the reply line and the extension's `cache:` log line are built on.
 
 ## Make a saved picture or song again
 
-The server writes the prompt, size, steps, seed and model into every picture (a PNG text chunk) and the prompt, lyrics,
+For Z-Image there is a **Time shift** chip between the steps and the seed (1 to 10, the model's own is 3; the cross beside it goes back to that, and a picture made with another value says "shift N" under it). 
+The server writes the prompt, size, steps, seed, time shift (Z-Image) and model into every picture (a PNG text chunk) and the prompt, lyrics,
 language, length, steps, seed and model into every song (a WAV comment), so a file says how it was made. In a picture or music
 model's composer, the file button beside the send button ("Open the settings of a saved picture or song") takes such a file and
 puts everything back: it switches to the file's model (or the first model of that kind, if this server has not got it),

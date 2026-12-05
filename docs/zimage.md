@@ -49,8 +49,17 @@ when everything is resident (text encoder 7.0 GB, transformer 7.1 GB, VAE 1.4 GB
 
 - **Size**: each side a multiple of **16** between 256 and 2048 (Qwen-Image snaps to 32). Default 768x768.
 - **Steps**: 1 to 200, default **8**. Z-Image-Turbo is distilled for 8 steps; more steps are slower and do not make
-  it better. The schedule is flow matching with Euler steps and a fixed shift of 3 (the checkpoint's
-  `scheduler_config.json`).
+  it better. The schedule is flow matching with Euler steps and a time shift, 3 by default (the checkpoint's
+  `scheduler_config.json`; see *Time shift* below).
+- **Time shift** (`shift`, 1 to 10): the scheduler's `s' = shift * s / (1 + (shift - 1) * s)` over the steps' linear sigmas. A higher value spends more of the steps
+  at high noise (the large shapes and the composition, which is what a larger picture wants), a lower one more on detail; 1 is the plain linear schedule. The
+  checkpoint's own value, 3, is what the model was distilled with, so the further from it the more a picture can suffer: it is a knob to try, as in the model's own
+  demo (a "Time Shift" slider, 1 to 10, default 3). `coli run --shift 5`, `--shift 5` or `/shift 5` in `coli chat`, `"shift": 5` in a request to
+  `/v1/images/generations` (the answer says the one used in `colibri.shift`, and a picture's saved settings record it), and a **Time shift** chip beside the steps in
+  the dashboard when the model is Z-Image; `/shift default` or the chip's cross goes back to the model's own. Asking for 3, or for nothing, gives the very same picture
+  as before the setting existed. Qwen-Image and FLUX.2 have a size-dependent schedule of their own and refuse `shift`. The engine (`zimage --shift X`, or `shift` in a `GEN` line)
+  takes `0` as "the checkpoint's" and refuses what is outside 1 to 10; its READY line says the range (`"shift": {"default": 3, "min": 1, "max": 10}`), which is how a
+  client knows the model has one.
 - **Seed**: the same seed gives the same picture. The noise is colibri's own generator, not PyTorch's, so a seed does
   not reproduce a picture made by the diffusers pipeline; the engine is held to the pipeline by feeding it the
   pipeline's own noise (below).

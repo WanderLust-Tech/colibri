@@ -5,6 +5,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Z-Image's time shift
+
+The scheduler's time shift, which the model's own demo offers as a "Time Shift" slider (1 to 10, default 3) and colibrì kept at the checkpoint's 3, is a setting now: `coli run --shift 5`, `/shift` in `coli chat`, `"shift"` in an image request, and a Time shift chip in the dashboard for Z-Image.
+The default is bit for bit the old picture; the saved settings and the answer record the value used. [docs/zimage.md](docs/zimage.md), [docs/fork-changes.md](docs/fork-changes.md) 2.64
+
 ### Qwen-Image edits: the vision tower's mergers on the card
 
 The last piece of the vision tower still on the CPU (the mergers after the last block and each deepstack tap) runs on the Vulkan chain, through a LayerNorm op that now takes rows up to 4608 wide (it stopped at 4096): a warm tower 0.55 s to 0.41 s on an RTX 5090, about 0.14 s of a 5.9 s edit.

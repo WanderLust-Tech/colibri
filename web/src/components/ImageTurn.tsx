@@ -1,9 +1,9 @@
 import { useEffect, useState, type ReactNode } from "react"
-import { ChevronDown, Copy, Dices, Download, Footprints, ImagePlus, Proportions, RefreshCw, RotateCcw, X } from "lucide-react"
+import { ChevronDown, Copy, Dices, Download, Footprints, ImagePlus, Proportions, RefreshCw, RotateCcw, Timer, X } from "lucide-react"
 
-import type { GeneratedImage, ImageProgress } from "@/lib/api"
+import type { GeneratedImage, ImageProgress, ShiftLimits } from "@/lib/api"
 import {
-  MAX_STEPS, MIN_STEPS, SIZE_PRESETS, clampSteps, duration, elapsedClock, presetOf, progressFraction,
+  MAX_STEPS, MIN_STEPS, SIZE_PRESETS, clampShift, clampSteps, duration, elapsedClock, presetOf, progressFraction,
   sizeKey, snapSide, validSide, type ImageSize,
 } from "@/lib/images"
 import { cn } from "@/lib/utils"
@@ -92,6 +92,7 @@ export function ImageResultCard({ image, copied, busy, onDownload, onCopySeed, o
       <span>{image.width} × {image.height}</span>
       {image.edit ? <span>{t("image.meta.edit", { n: image.edit })}</span> : null}
       <span>{t("image.meta.steps", { n: image.steps })}</span>
+      {image.shift !== undefined && <span>{t("image.meta.shift", { n: image.shift })}</span>}
       <span>{t("image.meta.seed", { seed: image.seed })}</span>
       {image.seconds != null && <span title={breakdown}>{duration(image.seconds, locale)}</span>}
     </p>
@@ -110,7 +111,7 @@ export function ImageStoppedCard({ request, finish, busy, onRetry }: { request: 
   return <div className="image-turn">
     <div className="image-stopped">
       <span>{finish === "aborted" ? t("image.cancelled") : t("image.failed")}</span>
-      <small>{request.width} × {request.height} · {t("image.meta.steps", { n: request.steps })}</small>
+      <small>{request.width} × {request.height} · {t("image.meta.steps", { n: request.steps })}{request.shift !== undefined ? ` · ${t("image.meta.shift", { n: request.shift })}` : ""}</small>
       <button type="button" className="image-action" onClick={onRetry} disabled={busy}><RotateCcw /><span>{t("image.retry")}</span></button>
     </div>
   </div>
@@ -124,7 +125,7 @@ const RATIOS = [...new Set(SIZE_PRESETS.map((preset) => preset.ratio))]
    chips sit for a text model. A custom side is typed freely and snapped to a
    multiple of 32 when the field is left; a valid value counts right away, so
    sending straight from the field uses what is on screen. */
-export function ImageControls({ size, custom, steps, seed, seedValid, onSize, onCustom, onSteps, onSeed, canEdit = false, auto = false, onAuto, onAttach }: {
+export function ImageControls({ size, custom, steps, seed, seedValid, onSize, onCustom, onSteps, onSeed, shift, canEdit = false, auto = false, onAuto, onAttach }: {
   size: ImageSize
   custom: boolean
   steps: number
@@ -134,6 +135,8 @@ export function ImageControls({ size, custom, steps, seed, seedValid, onSize, on
   onCustom: (custom: boolean) => void
   onSteps: (steps: number) => void
   onSeed: (seed: string) => void
+  /* A model with a time shift (Z-Image): its range, and the value held (null: the model's own, which a request then leaves out). */
+  shift?: { value: number | null; limits: ShiftLimits; onChange: (value: number | null) => void }
   /* A model that edits pictures: the attach button, and, while pictures are
      attached, a size that follows the last of them (`auto`). */
   canEdit?: boolean
@@ -147,6 +150,16 @@ export function ImageControls({ size, custom, steps, seed, seedValid, onSize, on
   const [stepsText, setStepsText] = useState(String(steps))
   useEffect(() => { setWidth(String(size.width)); setHeight(String(size.height)) }, [size.width, size.height])
   useEffect(() => { setStepsText(String(steps)) }, [steps])
+  /* What the field shows follows the held value (the model's own when it is null), except while it is being typed in: then it shows the draft. */
+  const [shiftDraft, setShiftDraft] = useState<string | null>(null)
+  const shownShift = shift ? String(shift.value ?? shift.limits.default) : ""
+  /* The shift as typed becomes the held value: the model's own is no value at all (null), anything else is rounded to a tenth inside the range. */
+  const commitShift = (text: string) => {
+    if (!shift) return
+    const typed = text.trim() === "" ? null : clampShift(Number(text), shift.limits)
+    setShiftDraft(null)
+    shift.onChange(typed === shift.limits.default ? null : typed)
+  }
 
   const side = (axis: "width" | "height", text: string, commit: boolean) => {
     const value = Number(text)
@@ -203,6 +216,20 @@ export function ImageControls({ size, custom, steps, seed, seedValid, onSize, on
         }} />
       <span className="image-unit">{t("image.stepsUnit")}</span>
     </label>
+    {shift && <label className="image-chip" title={t("image.shiftHelp", { own: shift.limits.default, min: shift.limits.min, max: shift.limits.max })}>
+      <Timer aria-hidden="true" />
+      <input aria-label={t("image.shift")} inputMode="decimal" className="image-steps" value={shiftDraft ?? shownShift}
+        onChange={(event) => {
+          setShiftDraft(event.target.value)
+          const value = Number(event.target.value)
+          if (event.target.value && Number.isFinite(value) && value >= shift.limits.min && value <= shift.limits.max) shift.onChange(value === shift.limits.default ? null : clampShift(value, shift.limits))
+        }}
+        onBlur={(event) => commitShift(event.target.value)}
+        onKeyDown={(event) => { if (event.key === "Enter") commitShift(event.currentTarget.value) }} />
+      <span className="image-unit">{t("image.shiftUnit")}</span>
+      {shift.value !== null && <button type="button" className="image-clear" aria-label={t("image.shiftReset", { own: shift.limits.default })}
+        title={t("image.shiftReset", { own: shift.limits.default })} onClick={() => shift.onChange(null)}><X /></button>}
+    </label>}
     <label className={cn("image-chip", !seedValid && "invalid")} title={t("image.seedHelp")}>
       <Dices aria-hidden="true" />
       <input aria-label={t("image.seed")} aria-invalid={!seedValid} inputMode="numeric" className="image-seed" value={seed}

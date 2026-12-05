@@ -2651,6 +2651,7 @@ IMAGE_CHAT_COMMANDS = {
     "size":   "WxH       image size; /size alone lists the presets (TAB completes them)",
     "steps":  "N         denoising steps (more is slower and usually cleaner)",
     "seed":   "N|random  fix the seed to reproduce an image, or a new one each time",
+    "shift":  "X|default the scheduler's time shift, 1 to 10 (Z-Image only; the model's own is 3)",
     "image":  "PATH|clear  a picture to edit (several allowed; or drop a file on the prompt); alone, lists them",
     "render": "MODE      how images are drawn: kitty | iterm | sixel | blocks | none",
     "save":   "[PATH]    a copy of the last image: a folder, or a file name (.png is added)",
@@ -2678,14 +2679,14 @@ class LocalImageBackend:
         self.info = self.engine.info
 
     def generate(self, prompt, width, height, steps, seed, want_preview, on_progress,
-                 on_preview, on_interrupt, images=None, ref_resolution=None):
+                 on_preview, on_interrupt, images=None, ref_resolution=None, shift=None):
         from image_engine import encode_png
         def preview(meta, pixels):
             on_preview(meta.get("width"), meta.get("height"), meta.get("channels", 3), pixels)
         result = self.engine.generate(prompt, width, height, steps, seed, preview=want_preview,
                                       on_progress=on_progress, on_preview=preview,
                                       interruptible=True, on_interrupt=on_interrupt,
-                                      images=images, ref_resolution=ref_resolution)
+                                      images=images, ref_resolution=ref_resolution, shift=shift)
         result["png"] = encode_png(result["width"], result["height"], result["rgba"], 4)
         return result
 
@@ -2720,11 +2721,13 @@ class RemoteImageBackend:
         self.alive = True
 
     def generate(self, prompt, width, height, steps, seed, want_preview, on_progress,
-                 on_preview, on_interrupt, images=None, ref_resolution=None):
+                 on_preview, on_interrupt, images=None, ref_resolution=None, shift=None):
         import base64, urllib.request, urllib.error
         from image_engine import ImageCancelled, ImageEngineError, decode_png, encode_png
         body = {"model": self.model_id, "prompt": prompt, "steps": steps, "seed": seed, "n": 1,
                 "response_format": "b64_json", "stream": True}
+        if shift is not None:
+            body["shift"] = shift
         if width is not None and height is not None:
             body["size"] = f"{width}x{height}"
         if not want_preview:
@@ -2939,7 +2942,7 @@ class ImageProgress:
 def image_settings(a, info):
     """Size, steps and seed for the first image: the flags when given, the
     engine's defaults otherwise. Exits with the engine's rule on a bad flag."""
-    from image_engine import parse_size, check_size, check_steps, check_seed, ImageRequestError
+    from image_engine import parse_size, check_size, check_steps, check_seed, check_shift, ImageRequestError
     width, height = info["default_width"], info["default_height"]
     if getattr(a, "size", None):
         try: width, height = parse_size(a.size)
@@ -2953,7 +2956,9 @@ def image_settings(a, info):
     if seed is not None:
         problem = check_seed(seed)
         if problem: sys.exit(f"{C.yel}--seed: {problem}{C.r}")
-    settings = {"width": width, "height": height, "steps": steps, "seed": seed, "images": [],
+    try: shift = check_shift(getattr(a, "shift", None), info)
+    except ImageRequestError as error: sys.exit(f"{C.yel}--shift: {error}{C.r}")
+    settings = {"width": width, "height": height, "steps": steps, "seed": seed, "shift": shift, "images": [],
                 "ref_resolution": getattr(a, "ref_resolution", None),
                 "size_set": bool(getattr(a, "size", None))}
     for path in getattr(a, "image", None) or []:
@@ -3032,7 +3037,8 @@ def generate_image(backend, prompt, settings, protocol, out=None, stream=None, l
                                   settings["steps"], seed, previews, progress.progress,
                                   progress.preview, progress.interrupted,
                                   images=settings.get("images") or None,
-                                  ref_resolution=settings.get("ref_resolution"))
+                                  ref_resolution=settings.get("ref_resolution"),
+                                  shift=settings.get("shift"))
     except ImageCancelled:
         progress.stop()
         print(f"  {C.yel}■ cancelled{C.r}\n", file=stream)
@@ -3106,7 +3112,7 @@ def save_last_image(last, where):
 def image_repl(a, backend, model_id):
     """coli chat for an image model: every line is a prompt, every answer a picture."""
     import term_image
-    from image_engine import (parse_size, check_size, nearest_size, check_steps, check_seed,
+    from image_engine import (parse_size, check_size, nearest_size, check_steps, check_seed, check_shift,
                               ImageRequestError, image_dir, SIZE_PRESETS)
     info = backend.info
     settings = image_settings(a, info)
@@ -3114,7 +3120,7 @@ def image_repl(a, backend, model_id):
     print(f"  {C.grn}✦ {model_id}{C.r} {C.dim}· {backend.mode} · images are saved to "
           f"{image_dir()}{C.r}")
     print(f"  {C.dim}describe an image and press Enter · Ctrl-C stops it · /size /steps /seed · "
-          f"/save · /help · :q exits{C.r}")
+          f"{'/shift · ' if isinstance(info.get('shift'), dict) else ''}/save · /help · :q exits{C.r}")
     size_text = (f"{settings['width']}x{settings['height']}" if settings["width"] is not None
                  else "size follows the last picture")
     print(f"  {C.dim}{size_text} · {settings['steps']} steps · seed "
@@ -3214,6 +3220,16 @@ def image_repl(a, backend, model_id):
             if problem: print(f"  {C.yel}  {problem}, or /seed random{C.r}\n"); continue
             settings["seed"] = seed
             print(f"  {C.dim}✦ seed {seed}: the same prompt now gives the same image{C.r}\n"); continue
+        if name == "shift":
+            if rest.lower() in ("", "default", "model", "none", "off"):
+                settings["shift"] = None
+                print(f"  {C.dim}✦ the model's own time shift{C.r}\n"); continue
+            try: shift = float(rest)
+            except ValueError: shift = None
+            try: shift = check_shift(shift, info) if shift is not None else check_shift(rest, info)
+            except ImageRequestError as error: print(f"  {C.yel}  {error}, or /shift default{C.r}\n"); continue
+            settings["shift"] = shift
+            print(f"  {C.dim}✦ time shift {shift:g}{C.r}\n"); continue
         if name == "save":
             path, why = save_last_image(last, rest.strip())
             if why: print(f"  {C.yel}  {why}{C.r}\n")
@@ -5095,7 +5111,7 @@ def main():
     music_flags=(("--lyrics",dict(default=None,metavar="TEXT|@FILE",help="the lyrics (music models; default: instrumental); @FILE reads them from a file")),
                  ("--language",dict(default=None,metavar="CODE",help="language of the vocals, like en, zh, ja (music models; default: unknown)")),
                  ("--duration",dict(type=float,default=None,metavar="S",help="seconds of music, 1 to 600 (music models; default 30, or the planner's choice with --plan)")),
-                 ("--shift",dict(type=float,default=None,help="the sampler's timestep shift (music models; default 1)")),
+                 ("--shift",dict(type=float,default=None,help="the time shift: a music model's sampler (default 1), or Z-Image's scheduler (1 to 10; the model's own is 3)")),
                  ("--bpm",dict(type=int,default=None,help="tempo in beats per minute (music models; default: left to the model)")),
                  ("--key",dict(default=None,metavar="KEY",help='musical key, like "C Major" (music models)')),
                  ("--time-signature",dict(default=None,metavar="N",help='time signature, like 4 or 3/4 (music models)')),
@@ -5148,6 +5164,7 @@ def main():
     pmu.add_argument("--no-dcw",action="store_true",help="turn off the sampler's wavelet correction")
     pc=sub.add_parser("chat", parents=[common])
     for flag,kw in image_flags: pc.add_argument(flag,**kw)
+    pc.add_argument("--shift",type=float,default=None,help="Z-Image: the scheduler's time shift, 1 to 10 (the model's own is 3; /shift in the chat changes it)")
     pc.add_argument("--attach", nargs="?", const="http://127.0.0.1:8000", default=None,
                     help="chat against a running `coli serve` instead of spawning an engine "
                          "(keeps the model loaded and the expert cache warm across chat sessions). "

@@ -12,6 +12,7 @@ export interface MediaSettings {
   prompt: string
   seed?: number
   steps?: number
+  shift?: number
   width?: number
   height?: number
   lyrics?: string
@@ -48,6 +49,11 @@ export function parseRecord(raw: string): MediaSettings | null {
   for (const key of ["seed", "steps", "width", "height", "duration"] as const) {
     const value = number(record[key])
     if (value !== undefined) settings[key] = value
+  }
+  /* a picture's time shift (Z-Image); a song's record has a shift too, the sampler's, which the page does not refill */
+  if (record.kind === "image") {
+    const shift = number(record.shift)
+    if (shift !== undefined) settings.shift = shift
   }
   if (typeof record.lyrics === "string") settings.lyrics = record.lyrics
   if (typeof record.language === "string") settings.language = record.language
@@ -121,6 +127,8 @@ export interface Refill {
   prompt: string
   seed?: string
   steps?: number
+  /* A picture's time shift, as recorded; the page keeps it only for a model that has one. */
+  shift?: number
   size?: ImageSize
   duration?: number
   language?: string
@@ -137,6 +145,7 @@ export function refillFrom(
   if (settings.seed !== undefined && Number.isInteger(settings.seed) && settings.seed >= 0 && settings.seed <= MAX_SEED) plan.seed = String(settings.seed)
   if (settings.kind === "image") {
     if (settings.steps !== undefined) plan.steps = clampSteps(settings.steps)
+    if (settings.shift !== undefined && settings.shift > 0) plan.shift = settings.shift
     if (settings.width !== undefined && settings.height !== undefined && validSide(settings.width) && validSide(settings.height)) {
       plan.size = { width: settings.width, height: settings.height }
     }

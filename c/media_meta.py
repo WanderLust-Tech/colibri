@@ -36,7 +36,7 @@ def record(kind, model, **fields):
 
 def image_record(request, result, model):
     return record("image", model, prompt=request["prompt"], width=result["width"], height=result["height"],
-                  steps=result["steps"], seed=result["seed"],
+                  steps=result["steps"], shift=result.get("shift"), seed=result["seed"],
                   edit=len(request["images"]) if request.get("images") else None,
                   ref_resolution=request.get("ref_resolution") if request.get("images") else None)
 

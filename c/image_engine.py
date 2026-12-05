@@ -322,14 +322,17 @@ class ImageEngine:
 
     def generate(self, prompt, width, height, steps, seed, preview=False, on_progress=None,
                  on_preview=None, cancelled=None, on_idle=None, interruptible=False,
-                 on_interrupt=None, images=None, ref_resolution=None):
+                 on_interrupt=None, images=None, ref_resolution=None, shift=None):
         """Run one GEN to its final frame and return the image.
 
         With `images` (a list of {"width","height","rgba"}, see edit_pictures) the request is an edit of
         those pictures; width and height may then be None, which has the engine derive the size from the
         last picture, and `ref_resolution` sets how large the engine works on the pictures.
 
-        Returns {"width","height","channels","seed","steps","timings","rgba"}.
+        `shift` is the scheduler's time shift (Z-Image: READY's `shift` range); None keeps the checkpoint's.
+
+        Returns {"width","height","channels","seed","steps","shift","timings","rgba"} ("shift" is None
+        from an engine that has none).
         Raises ImageCancelled once the engine confirms a CANCEL, ImageEngineError
         for anything the engine refuses or a process that dies. `cancelled` is
         polled between frames and on every idle tick; with `interruptible` the
@@ -338,6 +341,8 @@ class ImageEngine:
         if _prompt_byte_length(prompt) > MAX_PROMPT_BYTES:
             raise ImageRequestError(f"`prompt` is longer than {MAX_PROMPT_BYTES} bytes.", "prompt")
         request = {"prompt": prompt, "steps": steps, "seed": seed, "preview": 1 if preview else 0}
+        if shift is not None:
+            request["shift"] = shift
         if width is not None:
             request["width"] = width
         if height is not None:
@@ -414,6 +419,7 @@ class ImageEngine:
                                 f"x{channels}, {len(payload)} bytes)")
                         return {"width": width_out, "height": height_out, "channels": 4,
                                 "seed": body.get("seed", seed), "steps": body.get("steps", steps),
+                                "shift": body.get("shift"),
                                 "timings": body.get("timings") or {}, "rgba": payload}
                     elif kind == "ERROR":
                         finished = True
@@ -544,6 +550,21 @@ def check_steps(steps):
     return None
 
 
+def check_shift(shift, info):
+    """The scheduler's time shift a request asks for (None: the checkpoint's), against the range the engine announced in READY (`shift`: {default, min, max};
+    only Z-Image has one). Returns the number as a float, or None; raises ImageRequestError."""
+    if shift is None:
+        return None
+    limits = info.get("shift")
+    if not isinstance(limits, dict):
+        raise ImageRequestError("`shift` is not a setting of this model: only Z-Image has a time shift.", "shift")
+    low, high = float(limits.get("min", 1)), float(limits.get("max", 10))
+    if isinstance(shift, bool) or not isinstance(shift, (int, float)) or not low <= shift <= high:       # NaN and infinity fail this too
+        raise ImageRequestError(f"`shift` must be a number between {low:g} and {high:g}: the scheduler's time shift "
+                                f"(the model's own is {float(limits.get('default', 3)):g}).", "shift")
+    return float(shift)
+
+
 def check_seed(seed):
     if isinstance(seed, bool) or not isinstance(seed, int) or not 0 <= seed <= MAX_SEED:
         return f"seed must be an integer between 0 and {MAX_SEED}"
@@ -553,7 +574,7 @@ def check_seed(seed):
 def image_request(body, info, edit=False):
     """Validate an OpenAI-style images request against the engine's READY.
 
-    Returns {"prompt","width","height","steps","seed","seed_given","ref_resolution"}; raises
+    Returns {"prompt","width","height","steps","shift","seed","seed_given","ref_resolution"}; raises
     ImageRequestError naming the offending parameter. The rules are the
     contract's: n must be 1, a size either as "WxH" or as width/height, the
     engine's side multiple and range, a non-empty prompt. For an edit (`edit`), no size
@@ -606,6 +627,7 @@ def image_request(body, info, edit=False):
     problem = check_steps(steps)
     if problem:
         raise ImageRequestError(problem + ".", "steps")
+    shift = check_shift(body.get("shift"), info)
     seed = body.get("seed")
     seed_given = seed is not None
     if seed_given:
@@ -614,7 +636,7 @@ def image_request(body, info, edit=False):
             raise ImageRequestError(problem + ".", "seed")
     else:
         seed = random_seed()
-    return {"prompt": prompt, "width": width, "height": height, "steps": steps,
+    return {"prompt": prompt, "width": width, "height": height, "steps": steps, "shift": shift,
             "seed": seed, "seed_given": seed_given, "ref_resolution": ref_resolution}
 
 

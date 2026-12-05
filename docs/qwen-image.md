@@ -264,7 +264,8 @@ open("fox.png", "wb").write(base64.b64decode(d["data"][0]["b64_json"])); print(d
 
 Request fields: `model`, `prompt`, `size` (`"WxH"`, or `width` and
 `height`), `steps`, `seed`, `n` (must be 1), `response_format` (only
-`b64_json`), `stream`. The answer:
+`b64_json`), `stream`, and `shift` for a model that has a time shift (Z-Image,
+1 to 10: [zimage.md](zimage.md); the others refuse it, 400, `param: shift`). The answer:
 
 ```
 {"created": <unix time>,
@@ -273,7 +274,7 @@ Request fields: `model`, `prompt`, `size` (`"WxH"`, or `width` and
              "timings": {"encode": <s>, "denoise": <s>, "decode": <s>}}}
 ```
 
-`colibri.seed` is the seed actually used, drawn by the server when the request
+`colibri` also has `shift`, the time shift used, for a model that has one. `colibri.seed` is the seed actually used, drawn by the server when the request
 did not give one.
 
 With `"stream": true` the answer is Server-Sent Events:

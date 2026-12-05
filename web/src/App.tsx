@@ -33,12 +33,12 @@ import { Textarea } from "@/components/ui/textarea"
 import { dashboardTags, newChatTag } from "@/lib/tags"
 import {
   answerApproval, editsImages, generateImage, generatesImages, generatesMusic, getHealth, listModelInfo, listTools, makesEmbeddings, ranksDocuments, setClientTags, streamChat,
-  type ChatMessage, type GeneratedImage, type HealthResponse, type ModelInfo, type MusicLimits, type PresetInfo, type StreamChatResult,
+  type ChatMessage, type GeneratedImage, type HealthResponse, type ModelInfo, type MusicLimits, type PresetInfo, type ShiftLimits, type StreamChatResult,
 } from "@/lib/api"
 import { controlDefaults } from "@/lib/presets"
 import {
   DEFAULT_SIZE, DEFAULT_STEPS, chatTurns, clampSteps, dataUrlBlob, derivedSize, imageFileName, loadPicture, parseSeed,
-  parseSize, presetOf, randomSeed, sizeKey, validSide, type EditPicture, type ImageSize,
+  parseSize, presetOf, randomSeed, shiftToSend, sizeKey, validSide, type EditPicture, type ImageSize,
 } from "@/lib/images"
 import { branchAt, editFrom, isPlainTurn, resendFrom, REWRITES, type Rewrite } from "@/lib/chat"
 import { DEFAULT_MUSIC_LIMITS } from "@/lib/music"
@@ -107,6 +107,8 @@ export default function App() {
   /* Of those, the ones whose engine also edits pictures (the image_edit capability),
      with what /v1/images/edits accepts. */
   const [editLimits, setEditLimits] = useState<Record<string, NonNullable<ModelInfo["edit"]>>>({})
+  /* And the ones with a time shift (Z-Image): its range, from the same listing. */
+  const [imageShifts, setImageShifts] = useState<Record<string, ShiftLimits>>({})
   /* Models marked music_generation, with the limits of their /v1/models `audio` block. With one of
      them selected the conversation makes songs instead of text. */
   const [musicModels, setMusicModels] = useState<Record<string, MusicLimits>>({})
@@ -163,6 +165,11 @@ export default function App() {
   const [customSize, setCustomSize] = useState(() => !presetOf(parseSize(stored(localStorage, "colibri.imageSize", "")) || DEFAULT_SIZE))
   const [imageSteps, setImageSteps] = useState(() => clampSteps(Number(stored(localStorage, "colibri.imageSteps", String(DEFAULT_STEPS)))))
   const [seedText, setSeedText] = useState("")
+  /* The time shift of a model that has one: null is the model's own. Remembered like the size and steps. */
+  const [imageShift, setImageShift] = useState<number | null>(() => {
+    const kept = Number(stored(localStorage, "colibri.imageShift", ""))
+    return Number.isFinite(kept) && kept > 0 ? kept : null
+  })
   const [imageRun, setImageRun] = useState<ImageRun | null>(null)
   /* Pictures attached to the next image, which then edits them, and whether the
      size follows the last one. Kept after sending: refining an edit is the
@@ -213,6 +220,7 @@ export default function App() {
   const [toolsOff, setToolsOff] = useState(() => parseOff(stored(localStorage, "colibri.toolsOff", "")))
   const toolGroups = enabledGroups(toolsListing)
   const editLimit = imageMode ? editLimits[model] : undefined
+  const shiftRange = imageMode ? imageShifts[model] : undefined
   const canEdit = Boolean(editLimit)
   const attached = canEdit ? pictures : []
   const seed = parseSeed(seedText)
@@ -242,8 +250,11 @@ export default function App() {
     try { localStorage.setItem("colibri.toolsOff", formatOff(toolsOff)) } catch { /* restricted storage mode */ }
   }, [toolsOff])
   useEffect(() => {
-    try { localStorage.setItem("colibri.imageSize", sizeKey(imageSize)); localStorage.setItem("colibri.imageSteps", String(imageSteps)) } catch { /* restricted storage mode */ }
-  }, [imageSize, imageSteps])
+    try {
+      localStorage.setItem("colibri.imageSize", sizeKey(imageSize)); localStorage.setItem("colibri.imageSteps", String(imageSteps))
+      localStorage.setItem("colibri.imageShift", imageShift === null ? "" : String(imageShift))
+    } catch { /* restricted storage mode */ }
+  }, [imageSize, imageSteps, imageShift])
 
   // EFFECT #2
   useEffect(() => {
@@ -328,6 +339,7 @@ export default function App() {
       setContextLengths(Object.fromEntries(info.flatMap((item) => item.contextLength ? [[item.id, item.contextLength] as const] : [])))
       setImageModels(info.filter(generatesImages).map((item) => item.id))
       setEditLimits(Object.fromEntries(info.flatMap((item) => editsImages(item) && item.edit ? [[item.id, item.edit] as const] : [])))
+      setImageShifts(Object.fromEntries(info.flatMap((item) => item.imageShift ? [[item.id, item.imageShift] as const] : [])))
       setMusicModels(Object.fromEntries(info.filter(generatesMusic).map((item) => [item.id, item.music ?? DEFAULT_MUSIC_LIMITS] as const)))
       if (found.length && !found.includes(model)) setModel(found[0])
       setConnected(true)
@@ -594,7 +606,8 @@ export default function App() {
     const derived = files.length && sizeAuto && last ? derivedSize(last.width, last.height, editLimit?.refResolution?.default) : null
     const guess = derived && validSide(derived.width) && validSide(derived.height) ? derived : null
     const size = guess ?? imageSize
-    const request = { prompt, width: size.width, height: size.height, steps: imageSteps, seed: seed ?? randomSeed(), ...(files.length ? { edit: files.length } : {}) }
+    const shift = shiftToSend(imageShift, shiftRange)
+    const request = { prompt, width: size.width, height: size.height, steps: imageSteps, ...(shift !== undefined ? { shift } : {}), seed: seed ?? randomSeed(), ...(files.length ? { edit: files.length } : {}) }
     const assistant = imageTurn(request)
     setDraft("")
     updateMessages((current) => [...current, { ...message("user", prompt), mode: "image" }, assistant])
@@ -608,8 +621,8 @@ export default function App() {
     if (loading) return
     const files = image.edit ? editFiles.current.get(sourceId) : undefined
     if (image.edit && !files) { setError("image.editInputsGone"); return }
-    const { prompt, width, height, steps } = image
-    const assistant = imageTurn({ prompt, width, height, steps, seed: randomSeed(), ...(image.edit ? { edit: image.edit } : {}) })
+    const { prompt, width, height, steps, shift } = image
+    const assistant = imageTurn({ prompt, width, height, steps, ...(shift !== undefined ? { shift } : {}), seed: randomSeed(), ...(image.edit ? { edit: image.edit } : {}) })
     if (files) editFiles.current.set(assistant.id, files)
     updateMessages((current) => [...current, assistant])
     await runImage(assistant.id, assistant.generated!, files ? { files, auto: false } : undefined)
@@ -617,10 +630,10 @@ export default function App() {
 
   const imageRetry = async (item: ChatMessage) => {
     if (loading || !item.generated) return
-    const { prompt, width, height, steps, seed: previous, edit } = item.generated
+    const { prompt, width, height, steps, shift, seed: previous, edit } = item.generated
     const files = edit ? editFiles.current.get(item.id) : undefined
     if (edit && !files) { setError("image.editInputsGone"); return }
-    const request = { prompt, width, height, steps, seed: previous, ...(edit ? { edit } : {}) }
+    const request = { prompt, width, height, steps, ...(shift !== undefined ? { shift } : {}), seed: previous, ...(edit ? { edit } : {}) }
     updateMessages((current) => current.map((turn) => turn.id === item.id ? { ...turn, finish: undefined, generated: request } : turn))
     await runImage(item.id, request, files ? { files, auto: false } : undefined)
   }
@@ -645,6 +658,7 @@ export default function App() {
     if (settings.kind === "image") {
       setSeedText(plan.seed ?? "")
       if (plan.steps !== undefined) setImageSteps(plan.steps)
+      if (plan.shift !== undefined) setImageShift(shiftToSend(plan.shift, imageShifts[plan.model]) ?? null)     /* the model's own, or one this model cannot take, is no shift */
       if (plan.size) { setImageSize(plan.size); setCustomSize(!presetOf(plan.size)); setSizeAuto(false) }
     } else {
       music.setSeedText(plan.seed ?? "")
@@ -971,6 +985,7 @@ export default function App() {
               <ImageControls size={imageSize} custom={customSize} steps={imageSteps} seed={seedText} seedValid={seed !== undefined}
                 onSize={(next) => { setSizeAuto(false); setImageSize(next) }} onCustom={(next) => { setSizeAuto(false); setCustomSize(next) }}
                 onSteps={setImageSteps} onSeed={setSeedText}
+                shift={shiftRange ? { value: imageShift, limits: shiftRange, onChange: setImageShift } : undefined}
                 canEdit={canEdit} auto={attached.length > 0 && sizeAuto} onAuto={attached.length ? () => setSizeAuto(true) : undefined}
                 onAttach={() => editRef.current?.click()} />
               </> : <>

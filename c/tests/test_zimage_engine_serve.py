@@ -95,6 +95,23 @@ class RealEngineServe(unittest.TestCase):
                 self.assertEqual(kind, "IMAGE", body)
                 break
 
+    def test_time_shift(self):
+        # READY says the checkpoint's shift and the range; no shift and the checkpoint's own are the same picture; another value is another picture,
+        # said in the IMAGE frame; what is out of range is an ERROR that leaves the engine ready
+        self.assertEqual(self.engine.info["shift"], {"default": 3, "min": 1, "max": 10})
+        default = self.generate(11)
+        self.assertEqual(default["shift"], 3)
+        same = self.generate(11, shift=3.0)
+        self.assertEqual(same["rgba"], default["rgba"], "shift 3 is the checkpoint's own")
+        other = self.generate(11, shift=7.5)
+        self.assertEqual(other["shift"], 7.5)
+        self.assertNotEqual(other["rgba"], default["rgba"], "the shift changed nothing")
+        self.assertNotEqual(self.generate(11, shift=1.0)["rgba"], other["rgba"])
+        for bad in (0.5, 0, 10.5, "x", True):
+            self.engine._send("GEN", {"id": "bad", "prompt": "x", "width": 256, "height": 256, "steps": 2, "shift": bad})
+            self.assertRegex(self._final("bad"), "shift must be between 1 and 10", bad)
+        self.assertEqual(self.generate(11)["rgba"], default["rgba"])
+
     def test_a_picture_to_edit_is_refused(self):
         self.engine._send("GEN", {"id": "edit", "prompt": "x", "images": [{"width": 4, "height": 4, "data": "AAAA"}]})
         self.assertRegex(self._final("edit"), "does not edit")

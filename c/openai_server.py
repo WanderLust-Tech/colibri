@@ -6968,6 +6968,8 @@ class APIServer(ThreadingHTTPServer):
         if is_image_engine(self.engine):
             info = getattr(self.engine, "info", None) or {}
             entry["image"] = {key: info.get(key) for key in IMAGE_OPTION_KEYS}
+            if isinstance(info.get("shift"), dict):
+                entry["image"]["shift"] = info["shift"]       # Z-Image's time shift: {default, min, max}
             if info.get("edit") is True:
                 # what POST /v1/images/edits accepts, so a client can build a valid request
                 entry["image"]["edit"] = {
@@ -8398,7 +8400,8 @@ class APIHandler(BaseHTTPRequestHandler):
                                          request["steps"], request["seed"], preview=False,
                                          cancelled=self.client_disconnected,
                                          images=request.get("images"),
-                                         ref_resolution=request.get("ref_resolution"))
+                                         ref_resolution=request.get("ref_resolution"),
+                                         shift=request.get("shift"))
             except image_engine.ImageCancelled:
                 raise ClientCancelled() from None
             except image_engine.ImageEngineError as error:
@@ -8439,6 +8442,7 @@ class APIHandler(BaseHTTPRequestHandler):
                           "revised_prompt": None}],
                 "colibri": {"width": result["width"], "height": result["height"],
                             "seed": result["seed"], "steps": result["steps"],
+                            **({"shift": result["shift"]} if result.get("shift") is not None else {}),
                             "timings": result["timings"],
                             **({"file": result["file"]} if result.get("file") else {})}}
 
@@ -8530,7 +8534,7 @@ class APIHandler(BaseHTTPRequestHandler):
                                      preview=partial_images != 0, on_progress=on_progress,
                                      on_preview=on_preview, cancelled=cancelled,
                                      on_idle=on_idle, images=request.get("images"),
-                                     ref_resolution=request.get("ref_resolution"))
+                                     ref_resolution=request.get("ref_resolution"), shift=request.get("shift"))
         except image_engine.ImageCancelled:
             if not state["started"]:
                 raise ClientCancelled() from None

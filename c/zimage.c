@@ -1332,11 +1332,11 @@ static void send_error(const char *id, const char *m){
     fflush(stdout);
 }
 
-static void send_image(const char *id, int w, int h, uint64_t seed, int steps, const double tm[3], const uint8_t *rgba){
+static void send_image(const char *id, int w, int h, uint64_t seed, int steps, double shift, const double tm[3], const uint8_t *rgba){
     printf("IMAGE {\"id\":\""); json_escape_out(id);
-    printf("\",\"width\":%d,\"height\":%d,\"channels\":4,\"bytes\":%lld,\"seed\":%llu,\"steps\":%d,"
+    printf("\",\"width\":%d,\"height\":%d,\"channels\":4,\"bytes\":%lld,\"seed\":%llu,\"steps\":%d,\"shift\":%g,"
            "\"timings\":{\"encode\":%.2f,\"denoise\":%.2f,\"decode\":%.2f}}\n",
-           w, h, (long long)w * h * 4, (unsigned long long)seed, steps, tm[0], tm[1], tm[2]);
+           w, h, (long long)w * h * 4, (unsigned long long)seed, steps, shift, tm[0], tm[1], tm[2]);
     fwrite(rgba, 1, (size_t)w * h * 4, stdout);
     putchar('\n');
     fflush(stdout);
@@ -1416,10 +1416,17 @@ static int check_size(int w, int h, int steps, char *msg, size_t n){
     if (steps < 1 || steps > 200) { snprintf(msg, n, "steps must be between 1 and 200 (got %d)", steps); return -1; }
     return 0;
 }
+/* The scheduler's time shift a request may ask for: the range the model's own demo offers (1 to 10). 0 means the checkpoint's (scheduler_config.json: 3). */
+#define SHIFT_MIN 1.0
+#define SHIFT_MAX 10.0
+static int check_shift(double shift, char *msg, size_t n){
+    if (!(shift >= SHIFT_MIN && shift <= SHIFT_MAX)) { snprintf(msg, n, "shift must be between %g and %g (got %g)", SHIFT_MIN, SHIFT_MAX, shift); return -1; }
+    return 0;
+}
 
 /* Everything after the caption: noise (or lat_init, the oracle's own), the denoising loop, and the decode.
  * rgba is [height][width][4]. */
-static int engine_sample(Engine *e, int width, int height, int steps, uint64_t seed, const float *lat_init,
+static int engine_sample(Engine *e, int width, int height, int steps, double shift, uint64_t seed, const float *lat_init,
                          uint8_t *rgba, double timings[3], const Progress *pg, double t0, double t1,
                          char *msg, size_t msgn){
     int gh = height / 8, gw = width / 8, C = e->dit.in_ch;
@@ -1427,7 +1434,9 @@ static int engine_sample(Engine *e, int width, int height, int steps, uint64_t s
     float *lat = fmalloc(nlat), *np = fmalloc(nlat);
     if (lat_init) memcpy(lat, lat_init, nlat * 4); else randn(lat, nlat, seed);
     float sig[256], ts[256];
-    sched_sigmas(&e->sch, steps, sig, ts);
+    Sched sch = e->sch;
+    if (shift > 0) sch.shift = shift;                 /* this request's time shift, else the checkpoint's */
+    sched_sigmas(&sch, steps, sig, ts);
     ZGrid grid; zgrid_init(&grid, &e->dit, gh, gw, e->cap.Nc);
     int rc = 0;
     for (int i = 0; i < steps; i++) {
@@ -1457,17 +1466,18 @@ static int engine_sample(Engine *e, int width, int height, int steps, uint64_t s
 }
 
 /* Generates one image. rgba is [height][width][4]. Returns 0, or -1 with msg. */
-static int engine_generate(Engine *e, const char *prompt, int width, int height, int steps, uint64_t seed,
+static int engine_generate(Engine *e, const char *prompt, int width, int height, int steps, double shift, uint64_t seed,
                            uint8_t *rgba, double timings[3], const Progress *pg, char *msg, size_t msgn){
     double t0 = now_s();
     emit_progress(pg, "encode", 0, steps, t0);
     if (engine_caption(e, prompt, msg, msgn) < 0) return -1;
-    return engine_sample(e, width, height, steps, seed, NULL, rgba, timings, pg, t0, now_s(), msg, msgn);
+    return engine_sample(e, width, height, steps, shift, seed, NULL, rgba, timings, pg, t0, now_s(), msg, msgn);
 }
 
 static int serve_loop(Engine *e, int dw, int dh, int dsteps){
     printf("READY {\"model\":\"z-image\",\"default_width\":%d,\"default_height\":%d,\"default_steps\":%d,"
-           "\"min_side\":256,\"max_side\":2048,\"multiple\":16}\n", dw, dh, dsteps);
+           "\"min_side\":256,\"max_side\":2048,\"multiple\":16,\"shift\":{\"default\":%g,\"min\":%g,\"max\":%g}}\n",
+           dw, dh, dsteps, e->sch.shift, SHIFT_MIN, SHIFT_MAX);
     fflush(stdout);
     char *line;
     for (;;) {
@@ -1485,17 +1495,19 @@ static int serve_loop(Engine *e, int dw, int dh, int dsteps){
         const char *prompt = j && (v = json_get(j, "prompt")) && v->t == J_STR ? v->str : NULL;
         int w = (int)jnum(j, "width", dw), h = (int)jnum(j, "height", dh), steps = (int)jnum(j, "steps", dsteps);
         uint64_t seed = (uint64_t)jnum(j, "seed", (double)(time(NULL) & 0x7fffffff));
+        double shift = j && json_get(j, "shift") ? jnum(j, "shift", 0) : 0;      /* 0: the checkpoint's */
         if (!j) send_error(id, "bad GEN line (not JSON)");
         else if (!prompt || !*prompt) send_error(id, "empty prompt");
         else if (json_get(j, "images")) send_error(id, "this model does not edit pictures");
         else if (check_size(w, h, steps, msg, sizeof msg)) send_error(id, msg);
+        else if (json_get(j, "shift") && check_shift(shift, msg, sizeof msg)) send_error(id, msg);
         else {
             g_cancel_pending = 0;
             uint8_t *rgba = xmalloc((size_t)w * h * 4);
             double tm[3];
             Progress pg = { id, serve_cancelled, 0 };
-            if (engine_generate(e, prompt, w, h, steps, seed, rgba, tm, &pg, msg, sizeof msg)) send_error(id, msg);
-            else send_image(id, w, h, seed, steps, tm, rgba);
+            if (engine_generate(e, prompt, w, h, steps, shift, seed, rgba, tm, &pg, msg, sizeof msg)) send_error(id, msg);
+            else send_image(id, w, h, seed, steps, shift > 0 ? shift : e->sch.shift, tm, rgba);
             free(rgba);
         }
         if (j) json_free(j);
@@ -1703,7 +1715,7 @@ static void zi_vk_report(void){
 
 static void usage(void){
     fprintf(stderr,
-        "usage: zimage --model DIR --prompt TEXT [--width 768] [--height 768] [--steps 8] [--seed N] --out FILE.png\n"
+        "usage: zimage --model DIR --prompt TEXT [--width 768] [--height 768] [--steps 8] [--shift 3] [--seed N] --out FILE.png\n"
         "       zimage --model DIR --serve        line protocol: READY, then GEN {json} in, PROGRESS/IMAGE/ERROR out\n"
         "       zimage --model DIR --ref REFDIR   compare every stage with a reference dump\n"
         "env:   COLI_IMG_BITS=8|16|32 weight storage (default 8: int8 rows)\n"
@@ -1716,7 +1728,8 @@ int main(int argc, char **argv){
     coli_serve_binary_mode();
     const char *model = NULL, *ref = NULL, *prompt = NULL, *out = NULL;
     int width = 768, height = 768, steps = 8, serve = 0;
-    uint64_t seed = 42; int seed_set = 0;
+    double shift = 0;                                      /* 0: the checkpoint's (3) */
+    uint64_t seed = 42; int seed_set = 0; char shift_msg[160];
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
         if (!strcmp(a, "--model") && v) { model = v; i++; }
@@ -1726,6 +1739,7 @@ int main(int argc, char **argv){
         else if (!strcmp(a, "--width") && v) { width = atoi(v); i++; }
         else if (!strcmp(a, "--height") && v) { height = atoi(v); i++; }
         else if (!strcmp(a, "--steps") && v) { steps = atoi(v); i++; }
+        else if (!strcmp(a, "--shift") && v) { shift = atof(v); i++; if (check_shift(shift, shift_msg, sizeof shift_msg)) { fprintf(stderr, "%s\n", shift_msg); return 2; } }
         else if (!strcmp(a, "--seed") && v) { seed = strtoull(v, NULL, 10); seed_set = 1; i++; }
         else if (!strcmp(a, "--serve")) serve = 1;
         else if (!strcmp(a, "--threads") && v) {
@@ -1762,12 +1776,12 @@ int main(int argc, char **argv){
     if (check_size(width, height, steps, msg, sizeof msg)) { fprintf(stderr, "%s\n", msg); return 2; }
     uint8_t *rgba = xmalloc((size_t)width * height * 4);
     double tm[3];
-    if (engine_generate(&e, prompt, width, height, steps, seed, rgba, tm, NULL, msg, sizeof msg)) {
+    if (engine_generate(&e, prompt, width, height, steps, shift, seed, rgba, tm, NULL, msg, sizeof msg)) {
         fprintf(stderr, "[zimage] %s\n", msg); return 1;
     }
     if (write_png(out, rgba, width, height)) { fprintf(stderr, "[zimage] cannot write %s\n", out); return 1; }
-    fprintf(stderr, "[zimage] %s  %dx%d  %d steps  seed %llu  encode %.1f s  denoise %.1f s  decode %.1f s\n",
-            out, width, height, steps, (unsigned long long)seed, tm[0], tm[1], tm[2]);
+    fprintf(stderr, "[zimage] %s  %dx%d  %d steps  shift %g  seed %llu  encode %.1f s  denoise %.1f s  decode %.1f s\n",
+            out, width, height, steps, shift > 0 ? shift : e.sch.shift, (unsigned long long)seed, tm[0], tm[1], tm[2]);
     zi_vk_report();
     return 0;
 }

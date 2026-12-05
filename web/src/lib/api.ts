@@ -166,6 +166,9 @@ async function responseError(response: Response) {
   }
 }
 
+/* An image model's time shift, from its /v1/models `image.shift` (Z-Image): the model's own value and the range a request may use. */
+export interface ShiftLimits { default: number; min: number; max: number }
+
 export interface ModelInfo {
   id: string
   /* What a model does. colibri marks an image model with "image_generation"
@@ -180,6 +183,8 @@ export interface ModelInfo {
   /* What a music model ("music_generation") accepts, from the `audio` block of its
      /v1/models entry: the range of a clip in seconds, the sampler's steps. */
   music?: MusicLimits
+  /* The time shift of an image model that has one (Z-Image), from the `image` block. */
+  imageShift?: ShiftLimits
   /* A preset served by `coli router` (docs/presets.md): the model it runs and the settings it fills in. */
   preset?: PresetInfo
   /* The context window, in tokens, the engine serves this model with (the card's `context_length`). Absent until the
@@ -208,6 +213,15 @@ function editLimits(image: unknown): ModelInfo["edit"] {
   const refResolution = range && positive(range.default) && positive(range.min) && positive(range.max)
     ? { default: Number(range.default), min: Number(range.min), max: Number(range.max) } : undefined
   return { maxImages: Number(edit.max_images), ...(refResolution ? { refResolution } : {}) }
+}
+
+/* /v1/models: `image.shift` is {default, min, max} on a model with a time shift. Anything else is left out rather than guessed. */
+export function shiftLimits(image: unknown): ShiftLimits | undefined {
+  const raw = (image as { shift?: unknown } | undefined)?.shift
+  if (!raw || typeof raw !== "object") return undefined
+  const { default: own, min, max } = raw as Record<string, unknown>
+  const good = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value > 0
+  return good(own) && good(min) && good(max) && min <= own && own <= max ? { default: own, min, max } : undefined
 }
 
 /* The tasks a /v1/models `audio` block lists: the ones this page knows, in its order, and composing
@@ -271,7 +285,8 @@ export async function listModelInfo(baseUrl: string, apiKey: string, signal?: Ab
     const list = capabilities.filter((item): item is string => typeof item === "string")
     const edit = list.includes("image_edit") ? editLimits(image) : undefined
     const music = list.includes("music_generation") ? musicLimits(audio) : undefined
-    return { id, capabilities: list, ...(edit ? { edit } : {}), ...(music ? { music } : {}), ...(named ? { preset: named } : {}), ...window }
+    const imageShift = list.includes("image_generation") ? shiftLimits(image) : undefined
+    return { id, capabilities: list, ...(edit ? { edit } : {}), ...(music ? { music } : {}), ...(imageShift ? { imageShift } : {}), ...(named ? { preset: named } : {}), ...window }
   })
 }
 
@@ -1036,7 +1051,7 @@ export interface ImageTimings {
 export interface ImageGenerationResponse {
   created: number
   data: Array<{ b64_json?: string; url?: string; revised_prompt?: string | null }>
-  colibri?: { width: number; height: number; seed: number; steps: number; timings?: ImageTimings }
+  colibri?: { width: number; height: number; seed: number; steps: number; shift?: number; timings?: ImageTimings }
 }
 
 /* One picture of the conversation. The request fields are known from the
@@ -1048,6 +1063,8 @@ export interface GeneratedImage {
   height: number
   steps: number
   seed: number
+  /* The time shift the person chose, when it is not the model's own (Z-Image); the server's answer says the one used. */
+  shift?: number
   url?: string
   seconds?: number
   timings?: ImageTimings
@@ -1067,6 +1084,8 @@ export interface GenerateImageOptions {
   height?: number
   steps: number
   seed: number
+  /* The scheduler's time shift (Z-Image, within its `imageShift` range); left out, the model's own. */
+  shift?: number
   /* Pictures to edit (the prompt is then an instruction about them): the same
      request goes to /v1/images/edits as a multipart form, the way OpenAI's SDKs
      send it. */
@@ -1112,6 +1131,7 @@ function imageRequest(options: GenerateImageOptions, stream: boolean): RequestIn
     stream,
   }
   if (options.width !== undefined && options.height !== undefined) fields.size = `${options.width}x${options.height}`
+  if (options.shift !== undefined) fields.shift = options.shift
   if (options.images?.length) {
     /* multipart: the browser sets the boundary, so no Content-Type here */
     if (options.refResolution !== undefined) fields.ref_resolution = options.refResolution
@@ -1253,6 +1273,7 @@ export async function generateImage(options: GenerateImageOptions): Promise<Gene
     height: info?.height ?? options.height ?? 0,
     steps: info?.steps ?? options.steps,
     seed: info?.seed ?? options.seed,
+    ...(options.shift !== undefined ? { shift: info?.shift ?? options.shift } : {}),
     url,
     ...(info?.timings ? { timings: info.timings } : {}),
   }

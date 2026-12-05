@@ -129,7 +129,7 @@ class LauncherTest(unittest.TestCase):
 
     def test_image_commands_share_the_completion_machinery(self):
         self.assertEqual(set(self.cli.IMAGE_CHAT_COMMANDS),
-                         {"size", "steps", "seed", "image", "render", "save", "help", "quit"})
+                         {"size", "steps", "seed", "shift", "image", "render", "save", "help", "quit"})
         self.assertEqual(self.cli.chat_command("/size 1024x576"), ("size", "1024x576"))
         # a picture's path at the start of a line is a message, not a command
         self.assertEqual(self.cli.chat_command("/home/me/foto.png cosa vedi?"), (None, None))

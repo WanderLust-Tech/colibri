@@ -1,4 +1,4 @@
-import type { ChatMessage, ImageProgress } from "./api"
+import type { ChatMessage, ImageProgress, ShiftLimits } from "./api"
 
 /* The engine takes sides that are multiples of 32 between 256 and 2048 and
    answers an error otherwise (qwenimage READY: min_side, max_side, multiple). */
@@ -120,6 +120,19 @@ export function parseSize(text: string | null): ImageSize | null {
 export function clampSteps(value: number) {
   if (!Number.isFinite(value)) return DEFAULT_STEPS
   return Math.min(MAX_STEPS, Math.max(MIN_STEPS, Math.round(value)))
+}
+
+/* A time shift as the controls hold it: to a tenth, inside the model's range (the Space of Z-Image's authors steps by 0.1 too). */
+export function clampShift(value: number, limits: ShiftLimits) {
+  if (!Number.isFinite(value)) return limits.default
+  return Math.min(limits.max, Math.max(limits.min, Math.round(value * 10) / 10))
+}
+
+/* What a request sends: nothing for a model without a shift, for the model's own value (null, or what it is anyway) or when the control has not been touched. */
+export function shiftToSend(value: number | null, limits: ShiftLimits | undefined): number | undefined {
+  if (!limits || value === null) return undefined
+  const shift = clampShift(value, limits)
+  return shift === limits.default ? undefined : shift
 }
 
 /* An empty field means "draw a new seed"; anything else must be a whole
