@@ -50,7 +50,7 @@ the clone that serves port 8000):
 | `context_length` on the model card | `26af52c9` | yes | yes | yes (2026-11-10): `gemma4.exe` and `qwen36.exe` relinked, router restarted |
 | Z-Image-Turbo (text to picture) | `feat/zimage` | yes (`6a506de9`) | yes | yes (2026-11-18), 2.21 |
 | FLUX.2 klein 9B and 4B (text to picture and editing with reference pictures) | local main (2026-12-03) | yes (`0174bb79`) | yes | yes (2026-12-03: text to picture, then editing); both models uninstalled the same day (the user found the pictures mundane), the code stays, 2.45 |
-| `coli run --tools` (one question to a router, the answer alone on stdout, the trace on stderr) | local `main` (2026-12-05) | no | no | no, 2.62 |
+| `coli run --tools` (one question to a router, the answer alone on stdout, the trace on stderr) | `main` (2026-12-05) | yes (`f36143d6`) | yes | yes (2026-12-05): live clone fast-forwarded, no build or restart, 2.62 |
 | `coli chat --tools` (the router runs the tools for the terminal chat; asks before a change; `/tools`) | `main` (2026-12-05) | yes (`1e60f746`) | yes | yes (2026-12-05): live clone fast-forwarded, no build or restart, 2.61 |
 | The dashboard's tool-group picker (Web, Files, Git, Write chips beside the Tools switch; `colibri_tools` as a list) | `main` (2026-12-05) | yes (`ee7eddf3`) | yes | yes (2026-12-05): `web/dist` rebuilt (backup `dist.prev-groups`), 2.60 |
 | Keys of their own for the router (`coli key`, `api_keys.py`, the dashboard's API keys section; each runs models and uses only the tool groups it was given) | `main` (2026-12-05) | yes (`7ff655c3`) | yes | yes (2026-12-05): `web/dist` rebuilt (backup `dist.prev-keys`), router restarted, 2.59 |
@@ -922,7 +922,7 @@ Responses API to chat completions, which is all Codex speaks; the fork's `coli l
   decoder caught (the shift, a mid resnet, the mid attention, a shortcut, the SiLU of the last norm, a bias, an up block's resnets, the upsample, the groups, the shortcut's bias,
   the channel order).
 
-### 2.62 `coli run --tools` (`main`, 2026-12-05; local, not pushed, not deployed)
+### 2.62 `coli run --tools` (`main`, 2026-12-05; pushed (fork `f36143d6`) and deployed: live clone fast-forwarded, no build or restart; tried from the live clone with a throwaway key, removed after)
 
 - **`router_tools_cli.run` / `stream_turn`** and **`run_tools`** in `c/coli`: `coli run --tools [GROUPS] [--attach URL] [--api-key K] "question"` asks a running router (no engine starts; the other `coli run`s are untouched) with `colibri_tools` and a streamed, single-message request.
   The answer (the text after the last tool call) is written to stdout when the turn ends; the model's words before a tool, each call, the questions and the probe lines go to stderr. Exit 0, 1 (refused, unreachable, nothing on, no words, no router), 130 (Ctrl-C).
