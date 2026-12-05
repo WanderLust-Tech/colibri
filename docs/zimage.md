@@ -71,6 +71,7 @@ loading the weights the first time (the text encoder 5 s, the transformer 14 s);
 | 1024x1024, CPU | 41 s | 328 s | 11.1 s |
 | 1024x1024, **device chain** | **3.2 s** | **27 s** | 11.1 s |
 | 1024x1024, device chain, flash attention and the VAE on the device (later; the same card, 8 steps, seed 7) | **2.0 s** | **17.7 s** | **2.4 s** |
+| 1024x1024, the same with the VAE's mid attention on the device too (warm, 2026-12-04) | 0.86 s | 6.9 s | **1.1 s** |
 
 Qwen-Image-2.1 on the same machine, 768x768: CPU 18.3 s a step, device chain 1.04 s a step, VAE 1.8 s (its VAE runs
 on the device; Z-Image's runs there too since the last row of the table above). On the CPU the two are within a fifth of each other; Z-Image's advantage is
@@ -93,6 +94,16 @@ The VAE decoder runs on the device too when the chain does (`zimage_vae_vk.h`: F
 one GEMM, GroupNorm with SiLU is `chain_gn.comp`, a residual an add; the weights are the f32 ones, taps ordered (kx, ky, channel) as the
 CPU decoder's now are, so both read the same copy). 1024x1024: 10.9 s on the CPU, 2.4 s on the device, the picture 96 dB from the CPU
 decoder's (at most 1 of 255); `ZIMAGE_VAE_CPU=1` keeps it on the CPU, and a decode the device cannot do (its memory) is done on the CPU.
+
+The middle block's single-head attention over every pixel (512 channels a head, 16384 pixels at 1024x1024) runs on the device as well (`zvv_attn`):
+GroupNorm, the q, k and v matrices and their biases, `chain_attnf.comp` in its new bidirectional mode (`vkc_attn_w` with `win = -1`: every row over
+all the pixels, where the causal rows Gemma 4 uses see only the ones before), the output matrix and the residual add. A warm decode at 1024x1024 went
+from 2.16 s to 1.11 s (the first, 2.6 s to 1.49 s) on an RTX 5090, the picture within 1 of 255 of the CPU-attention one (98 to 101 dB).
+`COLI_VK_ZI_VAEATTN=cpu` keeps the attention on the CPU (the map goes down and back up as before), and so does a shape the chain's attention does not
+take (a head dim other than 256 or 512, fewer than `COLI_VK_ATTN_F` pixels). `COLI_VK_ZI_VAEATTN_CHECK=1` prints the device's distance to the CPU's
+attention (3e-7 relative to the attention's own change on the real model, at 1024x1024 and at 1536x1536, where the matrices go in two GEMMs);
+`=2` and `=3` are for tests and lose the picture: noise in place of the map, then also seeded random attention weights, because this model's own
+attention is degenerate (every pixel gets the same output, to float rounding) and a wrong scale, a missing bias or a missing key does not show in it.
 
 The attention is flash attention on the matrix units where the device has them (`chain_attn_fa.comp`, f16 operands; a discrete GPU
 only: an integrated one keeps the f32 kernel unless `COLI_VK_ATTN_FA=1`); `COLI_VK_ZI_ATTN=f32` keeps the f32 kernel. On an RTX 5090 at
@@ -134,10 +145,6 @@ seconds, for CI (`zimage-tiny-check`): padded caption and image rows, a timestep
 - **The base Z-Image** (`Tongyi-MAI/Z-Image`, 20.5 GB, bf16): the same network, but made for about 50 steps with
   classifier-free guidance (a second pass with a negative prompt each step). The engine loads it but runs it
   without guidance, which is not how it is meant to run (not tried); guidance is not implemented.
-- **The mid attention of the VAE on the device.** The decoder runs on the device (`zimage_vae_vk.h`, below) except the one
-  single-head attention over every pixel in the middle block (512 channels a head: past the chain's attention kernels), which
-  runs on the CPU between the two mid resnets, the map going down and back up (33 MB at 1024x1024); with it the decode is
-  2.4 s at 1024x1024 where the rest of the device's part is about one.
 - **Streaming blocks for a small card.** The chain runs only when the device holds all 30 blocks (about 7 GB with a
   1024x1024 step's buffers); on a card that cannot, the matrices still go to the device one by one.
 - **Previews** (`"preview": true` in a request) are not sent.

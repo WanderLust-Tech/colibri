@@ -2054,7 +2054,8 @@ int vkc_attn_w(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, VkcBuf *gate, VkcBu
     VkcAttnW w = *p;   /* the shader's push constants: VkcAttn's fields, then these */
     if (w.vd <= 0) w.vd = w.a.hd;
     int wide = w.a.hd > 256 || w.vd > 256;   /* head dim 257..512: chain_attn512 (Gemma 4's full-attention layers), plain causal rows only */
-    if (w.a.hd > 512 || w.vd > 512 || (wide && !KC.mpipe[PM_A512]) || w.a.H % w.a.KVH || w.win < 0 || w.ring < 0 || (w.sink && !snk)) return 0;
+    if (w.a.hd > 512 || w.vd > 512 || (wide && !KC.mpipe[PM_A512]) || w.a.H % w.a.KVH || w.win < -1 || w.ring < 0 || (w.sink && !snk)) return 0;
+    const int bidir = w.win == -1;   /* every row sees the positions 0..pos_base: chain_attnf's only (the VAE's mid attention) */
     VkcBind bd[7] = {B(q, 0), B(kc, 0), B(vc, 0), B(o, 1), B(gate, 0), B(sel, 0), B(snk, 0)};
     int G0 = w.a.KVH > 0 ? w.a.H / w.a.KVH : 0, fr = attnf_rows();
     if (fr > 0 && w.a.S >= fr && w.kv_pm && !g_kvh && w.vd == w.a.hd && (w.a.hd == 256 || w.a.hd == 512) && G0 >= 1 && G0 <= 32 &&
@@ -2066,7 +2067,7 @@ int vkc_attn_w(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, VkcBuf *gate, VkcBu
             for (int r0 = 0; ok && r0 < S; r0 += rr) {
                 VkcAttnW x = w;
                 int n = S - r0 < rr ? S - r0 : rr;
-                x.a.S = n; x.a.pos_base = w.a.pos_base + r0;
+                x.a.S = n; x.a.pos_base = bidir ? w.a.pos_base : w.a.pos_base + r0;
                 x.a.q_off += r0 * w.a.q_row; x.a.o_off += r0 * w.a.o_row;
                 if (r0 && !attn_slice_next()) return 0;
                 struct { VkcAttnW w; int br, B, anchor, part, st_off; } pc = {x, br, 0, 0, 0, 0};
@@ -2076,6 +2077,7 @@ int vkc_attn_w(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, VkcBuf *gate, VkcBu
             return ok;
         }
     }
+    if (bidir) return 0;   /* the other shaders have no such mask */
     if (wide) {   /* one workgroup per (head, row), the cache read as chain_attn reads it; no blocked or flash form */
         int S = w.a.S, rr = attn_slice_rows(S, w.a.pos_base, (double)w.a.H * (w.a.hd > w.vd ? w.a.hd : w.vd), 1, w.a.H), ok = 1;
         for (int r0 = 0; ok && r0 < S; r0 += rr) {

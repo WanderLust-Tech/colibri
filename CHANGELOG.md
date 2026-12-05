@@ -5,6 +5,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Z-Image: the VAE's mid attention on the card
+
+The one piece of Z-Image's VAE decode still on the CPU, the single-head attention over every pixel in the middle block, runs on the Vulkan chain through a new bidirectional mode of `chain_attnf.comp`
+(`vkc_attn_w` with `win = -1`), and a warm 1024x1024 decode goes from 2.16 s to 1.11 s on an RTX 5090 (the picture within 1 of 255 of the CPU-attention one). `COLI_VK_ZI_VAEATTN=cpu` keeps it on the CPU.
+[docs/zimage.md](docs/zimage.md), [docs/fork-changes.md](docs/fork-changes.md) 2.55
+
 ### Qwen-Image edits: the vision tower and the VAE encoder on the card
 
 The two stages of an edit that still ran on the CPU, the vision tower that reads the reference picture (3.4 to 4.7 s) and the VAE encoder that turns it into latents (1.8 s), run on the Vulkan chain (0.55 s and 0.19 s on an RTX 5090),

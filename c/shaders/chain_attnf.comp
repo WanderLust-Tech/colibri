@@ -4,7 +4,7 @@
 // cache (K[(row*KVH + kvh)*HD + d], row = position or position % ring), head dims 128, 256 and 512
 // (HDV at compile time: chain_attnf256.spv, chain_attnf512.spv), V as wide as K, no gate, no sink,
 // no selection list, no part mode. Gemma 4's layers: 256-wide sliding heads over a ring and 512-wide
-// full ones.
+// full ones. win = -1 makes it bidirectional: every row sees the positions 0..pos_base (Z-Image's VAE mid attention).
 // chain_attnb walks a tile of positions with 8 lanes a (head, row) pair and the arithmetic at one
 // multiply-add a shared-memory read (about 1.4 TFLOPS on an RTX 5090 over Gemma 4's 7k-token prompt, the
 // five 512-wide layers 2.5 s of it: chain_attn512 the same with a workgroup a pair). Here:
@@ -70,7 +70,9 @@ void main() {
     int s0 = int(gl_WorkGroupID.y) * p.br;
     int slast = min(s0 + p.br, p.S) - 1;
     int bfirst = p.win > 0 ? max(0, p.pos_base + s0 - p.win + 1) : 0;
-    int n = p.pos_base + slast + 1 - bfirst;
+    // win == -1: every row sees the positions 0..pos_base (a bidirectional attention, pos_base + 1 keys), not 0..pos_base + s
+    bool bidir = p.win < 0;
+    int n = (bidir ? p.pos_base : p.pos_base + slast) + 1 - bfirst;
     int tx = tid & 15, ty = tid >> 4;      // the scores' thread: pairs ty, ty + 16; positions tx, tx + 16
     int pg = tid >> 5, td = tid & 31;      // the output's thread: pairs 4 pg ..; dims 4 td of each chunk
     int sp = tid >> 3, k8 = tid & 7;       // the softmax's thread: pair sp, positions k8 + 8 i
@@ -86,7 +88,7 @@ void main() {
     for (int a = 0; a < 2; a++) {
         int pr = ty + 16 * a, rr = pr / G, s = s0 + rr;
         slive[a] = rr < p.br && s < p.S;
-        spos[a] = p.pos_base + s;
+        spos[a] = bidir ? p.pos_base : p.pos_base + s;
         sfirst[a] = p.win > 0 ? max(0, spos[a] - p.win + 1) : 0;
     }
     if (tid < M) { msh[tid] = -3.0e38; lsh[tid] = 0.0; }

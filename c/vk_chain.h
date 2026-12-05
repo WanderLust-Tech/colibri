@@ -140,7 +140,9 @@ int  vkc_attn(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, VkcBuf *gate, VkcBuf
  * ring the cache a ring of that many rows (position t in row t % ring); vd V's head dim
  * (0 = hd; also the output's per-head stride), at most 256; kv_pm position-major rows
  * (K[(row*KVH + kvh)*hd + d], V[(row*KVH + kvh)*vd + d]) instead of head-major; sink a
- * sink logit per head at snk[sink_off + h], which joins the softmax denominator only. */
+ * sink logit per head at snk[sink_off + h], which joins the softmax denominator only; win = -1: every row sees the positions
+ * 0..pos_base (bidirectional, pos_base + 1 keys; the VAE's mid attention), on chain_attnf's terms only (position-major float32 K and V,
+ * head dim 256 or 512, S >= COLI_VK_ATTN_F rows, no gate, sink or list), else 0 and nothing recorded. */
 typedef struct { VkcAttn a; int win, ring, vd, kv_pm, sink, sink_off; } VkcAttnW;
 int  vkc_attn_w(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, VkcBuf *gate, VkcBuf *sel, VkcBuf *snk,
                 const VkcAttnW *p);

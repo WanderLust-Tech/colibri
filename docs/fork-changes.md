@@ -50,11 +50,12 @@ the clone that serves port 8000):
 | `context_length` on the model card | `26af52c9` | yes | yes | yes (2026-11-10): `gemma4.exe` and `qwen36.exe` relinked, router restarted |
 | Z-Image-Turbo (text to picture) | `feat/zimage` | yes (`6a506de9`) | yes | yes (2026-11-18), 2.21 |
 | FLUX.2 klein 9B and 4B (text to picture and editing with reference pictures) | local main (2026-12-03) | yes (`0174bb79`) | yes | yes (2026-12-03: text to picture, then editing); both models uninstalled the same day (the user found the pictures mundane), the code stays, 2.45 |
-| Qwen-Image's vision tower and VAE encoder on the chain (`qvt_run`, `qve_encode`, `chain_vae.comp` mode 2; warm edit 14.9 s to 7.1 s) | local `main` (2026-12-04) | no | no | no, 2.54 |
-| Qwen-Image's text encoder on the chain (`qte_run`, 6.4 s to 0.23 s for an edit's prompt) | local `main` (2026-12-04) | no | no | no, 2.53 |
-| Qwen-Image's prompt prefix on the chain (`qic_prefix_run`, an edit's prefix 8.5-10.9 s to 1.1 s) | local `main` (2026-12-04) | no | no | no, 2.52 |
-| Z-Image's noise refiner on the chain (`zimage_chain.h`, steps 2.03 s to 0.89 s) | local `main` (2026-12-04) | no | no | no, 2.51 |
-| Z-Image's VAE decoder on the device (`zimage_vae_vk.h`) | local `main` (2026-12-03) | no | no | no, 2.49 |
+| Z-Image's VAE mid attention on the chain (`zvv_attn`, `chain_attnf.comp` bidirectional mode; warm 1024 decode 2.16 s to 1.11 s) | local `main` (2026-12-04) | no | no | no, 2.55 |
+| Qwen-Image's vision tower and VAE encoder on the chain (`qvt_run`, `qve_encode`, `chain_vae.comp` mode 2; warm edit 14.9 s to 7.1 s) | `main` (2026-12-04) | yes (`307c96f8`) | yes | yes (2026-12-04: `qwenimage.exe` rebuilt, backup `qwenimage.exe.prev-vae`, router restarted; a warm 768 edit 7.2 s through the router), 2.54 |
+| Qwen-Image's text encoder on the chain (`qte_run`, 6.4 s to 0.23 s for an edit's prompt) | `main` (2026-12-04) | yes (`15f2fb28`) | yes | yes (2026-12-04), 2.53 |
+| Qwen-Image's prompt prefix on the chain (`qic_prefix_run`, an edit's prefix 8.5-10.9 s to 1.1 s) | `main` (2026-12-04) | yes (`1529ccca`) | yes | yes (2026-12-04), 2.52 |
+| Z-Image's noise refiner on the chain (`zimage_chain.h`, steps 2.03 s to 0.89 s) | `main` (2026-12-04) | yes (`8a002a5a`) | yes | yes (2026-12-04), 2.51 |
+| Z-Image's VAE decoder on the device (`zimage_vae_vk.h`) | `main` (2026-12-03) | yes (`15b46944`) | yes | yes (2026-12-03), 2.49 |
 | Flash attention for Z-Image, Qwen-Image and FLUX.2 (`chain_attn_fa.comp`), and whole attention slices on a discrete GPU | `main` (2026-12-03) | yes (`32003785`) | yes | yes (2026-12-03): `vk_chain.o`, `zimage.exe`, `qwenimage.exe`, `flux2.exe` rebuilt (backups `.prev-flash`), router restarted, 2.48 |
 | JoyCaption Beta One (a picture in, a caption out; `joycaption.c`, family `joycaption`), its decode chain, the tower on the card and the dashboard's caption modes | `main` (2026-12-04) | yes (`1f2555cd`) | yes | yes (2026-12-04, the faster decode 2026-12-03): `joycaption.exe` is the `VK=1` build (backups `.prev-chain`, `.prev-tower`, `.prev-attn`), `web/dist` rebuilt, router restarted; the model folder is in `colibri-models`, 2.46 (the second one: see 2.46 JoyCaption) |
 | Installing and removing models while it runs (`coli model install`, router API, dashboard) | `feat/model-installer` | yes (`6b0e6432`) | yes | yes (2026-11-19), 2.22 |
@@ -904,7 +905,7 @@ Responses API to chat completions, which is all Codex speaks; the fork's `coli l
   storage, `colibri.routerMcpServers`), **Colibri: Review MCP Servers from the Router**, the menu's approve and revoke. 24 new tests (8 in a real VS Code with a real
   MCP server), 25 of 25 mutants caught. Extension repo, not yet pushed.
 
-### 2.49 Z-Image's VAE on the device (`main`, 2026-12-03; local, not pushed, not deployed)
+### 2.49 Z-Image's VAE on the device (`main`, 2026-12-03; pushed (fork `15b46944`) and deployed 2026-12-03)
 
 - **`zimage_vae_vk.h`**: the decoder half of `flux2_vae_vk.h` for Z-Image's 16-channel Flux VAE (no post-quant convolution, no batch-norm latents), run when the transformer's chain
   does; `ZIMAGE_VAE_CPU=1` and any failure keep the CPU decode. `zimage.c`'s convolution weights and taps now use FLUX.2's (kx, ky, channel) order (the device's GEMM reads the same
@@ -914,7 +915,19 @@ Responses API to chat completions, which is all Codex speaks; the fork's `coli l
   decoder caught (the shift, a mid resnet, the mid attention, a shortcut, the SiLU of the last norm, a bias, an up block's resnets, the upsample, the groups, the shortcut's bias,
   the channel order).
 
-### 2.54 Qwen-Image's vision tower and VAE encoder on the chain (`main`, 2026-12-04; local, not pushed, not deployed)
+### 2.55 Z-Image's VAE mid attention on the chain (`main`, 2026-12-04; local, not pushed, not deployed)
+
+- **`chain_attnf.comp` bidirectional mode** (`win = -1` in `vkc_attn_w`'s push constants: every row sees the positions 0..`pos_base`, `pos_base + 1` keys, in place of 0..`pos_base + s`) and `vkc_attn_w`'s handling of it:
+  taken only by chain_attnf (position-major float32 K and V, head dim 256 or 512, from `COLI_VK_ATTN_F` rows), else 0 with nothing recorded; a slice of rows keeps `pos_base` (the causal slices add their first row).
+  `win < -1` is refused as before; `chain_attnf256.spv` and `chain_attnf512.spv` rebuilt, causal calls unchanged (the Gemma 4 and Qwen3.6 cases of `test_vk_chain` pass as they did).
+- **`zvv_attn`** (`zimage_vae_vk.h`): GroupNorm, q/k/v GEMMs (32768 pixels a call) and biases from the attention's f32 matrices (uploaded at setup with the other tensors, their biases in the parameter buffer), the bidirectional
+  attention, the output GEMM and the residual add; where it declines (`COLI_VK_ZI_VAEATTN=cpu`, another head dim, under 16 pixels) the old CPU path runs, and a failure sends the decode to the CPU as before.
+- **Measured** (RTX 5090, warm 1024x1024): decode 2.16 s to 1.11 s (first 2.6 to 1.49), picture within 1 of 255 of the CPU-attention one (98 to 101 dB); the device against the CPU's attention 3e-7 relative to its change (also at 1536x1536, past the
+  32768-pixel GEMM chunk). Held: the tiny oracle on the VK and CPU-only builds, `test_vk_chain` (new `test_attn_bidir`: hd 256 and 512, partial blocks, T off the tile, sliced bytes equal, refusals), 15 of 15 engine mutants caught under the
+  `COLI_VK_ZI_VAEATTN_CHECK=3` test mode (scale, biases, matrices, key counts, slice offsets, norm parameters, residual, causal rows) with the no-op baseline surviving. Found on the way: this model's own mid attention is degenerate (the output is the
+  same for every pixel to float rounding), so the real-weights check could not see a wrong scale, a missing q bias or a missing key; the test modes `=2` (noise) and `=3` (random weights) exist for that.
+
+### 2.54 Qwen-Image's vision tower and VAE encoder on the chain (`main`, 2026-12-04; pushed (fork `307c96f8`) and deployed 2026-12-04)
 
 - **`qvt_run`** (`qwenimage_chain.h`): the Qwen3-VL vision tower as a device chain modelled on `joycaption_vis.h`: patch matmul, host position embedding and 2-D rotary table, per block `vkc_enc_norm`, the fused qkv matmul + bias
   (`[n][3 hidden]` rows: rope on q at offset 0 and k at `hidden` with row stride `3 hidden`, `vkc_enc_attn` with `kv_row = 3 hidden`), proj, tanh-GELU MLP; tap and final maps come down and the mergers run on the CPU (the
@@ -927,7 +940,7 @@ Responses API to chat completions, which is all Codex speaks; the fork's `coli l
   CPU-only build, 14 serve tests with and without a card, 29 of 29 mutations (the tower's rotary axes, position embedding, biases, key rotation, attention range, GELU, deepstack slots and timing, norms, residual, scale,
   mergers; the encoder's pooling, factor, stride, head gamma, attention, normalisation, pixel scaling, quant_conv, resnet gamma; the shader mode's zero frame, divisor, column tap and channel fold) caught.
 
-### 2.53 Qwen-Image's text encoder on the chain (`main`, 2026-12-04; local, not pushed, not deployed)
+### 2.53 Qwen-Image's text encoder on the chain (`main`, 2026-12-04; pushed (fork `15f2fb28`) and deployed 2026-12-04)
 
 - **`qte_run`** (`qwenimage_chain.h`): the Qwen3-VL language model's 36 layers as one device chain, modelled on `qwen3embed.c`'s: RMSNorm, q/k/v, head norms, RoPE, grouped-query causal attention (`vkc_attn_w`, position-major),
   o, residual, MLP, residual, a submission a layer. M-RoPE: the cos/sin table is built on the host with `te_rope`'s arithmetic from the (frame, row, column) positions; deepstack: each feature is scattered into a
@@ -940,7 +953,7 @@ Responses API to chat completions, which is all Codex speaks; the fork's `coli l
   16 of 16 mutations (the M-RoPE axes, cos/sin swapped, the base, the deepstack absent, from the first feature, after the wrong layer or shifted, heads not grouped, wrong norms, the last layer or a residual missing,
   epsilon, gate/up swapped, embeddings not uploaded) caught by the self-check at 5e-4 or worse (the bound is 1e-5).
 
-### 2.52 Qwen-Image's prompt prefix on the chain (`main`, 2026-12-04; local, not pushed, not deployed)
+### 2.52 Qwen-Image's prompt prefix on the chain (`main`, 2026-12-04; pushed (fork `1529ccca`) and deployed 2026-12-04)
 
 - **Found by timing**: through the router a 768x768 edit took 32 to 34 s, 27 s of it in the encode stage; stage timings (`edit encode:` lines, new) split that into the vision tower 3.4 s, the text encoder
   6.4 s, the VAE encoder 2 s and the reference prefix through the DiT 8.5 to 10.9 s: `dit_prefix_run` ran 32 blocks over 2336 rows on the CPU, with f32 CPU attention, where a denoising step over

@@ -541,6 +541,53 @@ static void test_attn_win(int S, int pos_base, int H, int KVH, int hd, int vd, i
     vkc_free(qb); vkc_free(kb); vkc_free(vb); vkc_free(sb); vkc_free(ob);
     free(q); free(kc); free(vc); free(snk); free(ref);
 }
+/* A bidirectional attention (win = -1: every one of S rows over all T positions, pos_base T - 1; one head, hd 256 or 512, position-major
+ * float32 K and V: Z-Image's VAE mid attention, 16384 pixels of 512 channels) against a double-precision reference; in slices of rows
+ * (COLI_VK_ATTN_SLICE=1) the same bytes; the forms chain_attnf does not take (a head dim of 128, fewer than COLI_VK_ATTN_F rows) record
+ * nothing and return 0. */
+static void test_attn_bidir(int S, int T, int hd, int qrow_pad, int expect_ok) {
+    int koff = 8, voff = 4, qrow = hd + qrow_pad, orow = hd;
+    float *q = fvec((size_t)S * qrow, 1.f), *kc = fvec((size_t)koff + (size_t)T * hd, 1.f), *vc = fvec((size_t)voff + (size_t)T * hd, 1.f);
+    float scale = 1.f / sqrtf((float)hd);
+    VkcBuf *qb = up(q, (size_t)S * qrow), *kb = up(kc, (size_t)koff + (size_t)T * hd), *vb = up(vc, (size_t)voff + (size_t)T * hd);
+    VkcBuf *ob = vkc_buf((size_t)S * orow * 4, VKC_DOWN);
+    VkcAttnW p = {{S, 1, 1, hd, T - 1, T, 0, qrow, hd, 0, 0, 0, 0, 0, orow, 0, 0, scale, koff, voff}, -1, 0, hd, 1, 0, 0};
+    vkc_begin(); int ok = vkc_attn_w(qb, kb, vb, ob, NULL, NULL, NULL, &p); vkc_submit(1);
+    if (!expect_ok) {
+        CHECK(!ok, "attn bidirectional S %d T %d hd %d: expected a refusal", S, T, hd);
+    } else {
+        float *ref = malloc((size_t)S * orow * sizeof *ref);
+        double *sc = malloc((size_t)T * sizeof *sc);
+        for (int s = 0; s < S; s++) {
+            double mx = -1e300, sum = 0;
+            for (int t = 0; t < T; t++) {
+                double a = 0; for (int d = 0; d < hd; d++) a += (double)q[(size_t)s * qrow + d] * kc[koff + (size_t)t * hd + d];
+                sc[t] = a * scale; if (sc[t] > mx) mx = sc[t];
+            }
+            for (int t = 0; t < T; t++) { sc[t] = exp(sc[t] - mx); sum += sc[t]; }
+            for (int d = 0; d < hd; d++) {
+                double a = 0; for (int t = 0; t < T; t++) a += sc[t] / sum * vc[voff + (size_t)t * hd + d];
+                ref[(size_t)s * orow + d] = (float)a;
+            }
+        }
+        float *o = vkc_ptr(ob);
+        double e = relerr(o, ref, (size_t)S * orow, 1e-3);
+        CHECK(ok && e < 2e-5, "attn bidirectional S %d T %d hd %d: err %.2e", S, T, hd, e);
+        if (!getenv("COLI_VK_ATTN_SLICE")) {
+            size_t bytes = (size_t)S * orow * sizeof(float);
+            float *whole = malloc(bytes); memcpy(whole, o, bytes);
+            setenv("COLI_VK_ATTN_SLICE", "1", 1);
+            vkc_begin(); ok = vkc_attn_w(qb, kb, vb, ob, NULL, NULL, NULL, &p);
+            ok = vkc_submit(1) && ok;
+            unsetenv("COLI_VK_ATTN_SLICE");
+            CHECK(ok && memcmp(whole, vkc_ptr(ob), bytes) == 0, "attention bidirectional slices changed bytes S %d T %d hd %d", S, T, hd);
+            free(whole);
+        }
+        free(ref); free(sc);
+    }
+    vkc_free(qb); vkc_free(kb); vkc_free(vb); vkc_free(ob);
+    free(q); free(kc); free(vc);
+}
 /* COLI_VK_ATTN_SLICE_WG as the run has it (NULL: unset), saved by a case that sets it and
  * given back after, so the slice cases after it run as the run asked */
 static char *slice_wg_save(void) { const char *e = getenv("COLI_VK_ATTN_SLICE_WG"); return e ? strdup(e) : NULL; }
@@ -4682,6 +4729,13 @@ int main(int argc, char **argv) {
     { VkcStats st; vkc_stats(&st); if (vkc_attn_block_rows() > 0 && !getenv("COLI_VK_ATTN_F"))
           CHECK(st.attn_f >= 8, "attn: %llu calls took chain_attnf (8 expected)", st.attn_f);
       printf("  register-tiled attention: %llu calls\n", st.attn_f); }
+    /* bidirectional rows (win = -1): every row over all T positions, the last block of rows partial, T not a multiple of the tile, a query row wider
+     * than the head; refused: a head dim chain_attnf has no shader for, and fewer rows than COLI_VK_ATTN_F */
+    if (vkc_attn_block_rows() > 0 && !getenv("COLI_VK_ATTN_F")) {
+        test_attn_bidir(64, 64, 512, 0, 1); test_attn_bidir(100, 333, 512, 24, 1); test_attn_bidir(70, 1000, 256, 0, 1);
+        test_attn_bidir(33, 130, 512, 8, 1); test_attn_bidir(300, 90, 512, 0, 1);
+        test_attn_bidir(64, 64, 128, 0, 0); test_attn_bidir(8, 64, 512, 0, 0);
+    }
     /* prompt chunks through the blocked attention (chain_attnb.comp, from 16 rows): Qwen3.6's
      * and Qwen3.8's head groups (8 and 12 a KV head), one head a KV head, lists, the window,
      * the ring, position-major rows and the sink; then the same cases on chain_attn */
