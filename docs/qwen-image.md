@@ -439,6 +439,9 @@ Run directly on an RTX 5090, a 768x768 edit of a 1024 picture, warm: vision towe
 (vision tower, text encoder 0.23 s, VAE encoder, reference prefix 1.1 s) 2.1 s, the edit 25.7 s at the start of 2026-12-04 to 7.1 s (4.3 s of it the
 8 denoising steps, 0.6 s the decode); the first edit after a start pays the uploads (about 2 s for the text encoder's weights, 0.3 s the tower's, 0.7 s the
 encoder's). The picture with everything on the device is 68.8 dB from the one with everything on the CPU (at most 3 of 255).
+The DiT's int8 GEMMs (78% of a step, by `COLI_VK_CHAIN_PROF=2`) then got a register-blocked tile (`chain_gemm.comp`, `COLI_VK_CHAIN_GEMM_QO`, 2026-12-05; 2 token tiles a workgroup
+for a day before it, 2026-12-04, then 4 again): a 1024x1024 render's 8 denoising steps 6.8 s to 5.8 s, a warm render 8.0 s to 7.0 s, the pictures bit for bit the same
+([fork-changes.md](fork-changes.md) 2.56, 2.57).
 
 Measured on a Radeon 780M (an integrated GPU sharing the RAM of the 8-core Zen 4
 above), 8 steps:

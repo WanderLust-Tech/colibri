@@ -5,6 +5,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Build
+
+`make fuzz-rans`, `fuzz-glm53-worker` and `test-asan` stop at once, with a message, where the toolchain has no ASan/UBSan runtime (MSYS2's mingw gcc), instead of failing at the link after `test-asan` had run `make clean`.
+
 ### Diffusion steps and long prompts: a register-blocked int8 GEMM
 
 On a 32-wide-subgroup device (NVIDIA) each subgroup of the int8/int4 prompt GEMM now owns 32 outputs x half the workgroup's token tiles instead of 16 outputs x all of them

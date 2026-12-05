@@ -50,7 +50,7 @@ the clone that serves port 8000):
 | `context_length` on the model card | `26af52c9` | yes | yes | yes (2026-11-10): `gemma4.exe` and `qwen36.exe` relinked, router restarted |
 | Z-Image-Turbo (text to picture) | `feat/zimage` | yes (`6a506de9`) | yes | yes (2026-11-18), 2.21 |
 | FLUX.2 klein 9B and 4B (text to picture and editing with reference pictures) | local main (2026-12-03) | yes (`0174bb79`) | yes | yes (2026-12-03: text to picture, then editing); both models uninstalled the same day (the user found the pictures mundane), the code stays, 2.45 |
-| The register-blocked int8 GEMM (`chain_gemm.comp` QO = 2, `COLI_VK_CHAIN_GEMM_QO`; Z-Image step 0.77 to 0.68 s, Qwen-Image denoise 6.8 to 5.8 s) | `main` (2026-12-05) | yes (`b9accc9d`) | yes | yes (2026-12-05): `zimage.exe`, `qwenimage.exe` rebuilt (backups `.prev-qo`), router restarted, 2.57 |
+| The register-blocked int8 GEMM (`chain_gemm.comp` QO = 2, `COLI_VK_CHAIN_GEMM_QO`; Z-Image step 0.77 to 0.68 s, Qwen-Image denoise 6.8 to 5.8 s) | `main` (2026-12-05) | yes (`b9accc9d`) | yes | yes (2026-12-05): `zimage.exe`, `qwenimage.exe`, `qwen36.exe`, `gemma4.exe` rebuilt (backups `.prev-qo`), router restarted, 2.57 |
 | Diffusion steps: the int8 GEMM at two token tiles (`vkc_gemm_tt`, `COLI_VK_CHAIN_GEMM_TT`), the chain profile printed; Z-Image step 0.86 to 0.77 s | `main` (2026-12-04) | yes (`d4e610b4`) | yes | yes (2026-12-04: `vk_chain.o`, `zimage.exe`, `qwenimage.exe` rebuilt in the live clone, backups `*.prev-tt`, router restarted; through the router a warm Z-Image render 8.6 s, Qwen-Image 8.3 s, an edit's denoise 3.76 s), 2.56 |
 | Z-Image's VAE mid attention on the chain (`zvv_attn`, `chain_attnf.comp` bidirectional mode; warm 1024 decode 2.16 s to 1.11 s) | `main` (2026-12-04) | yes (`a56c6e45`) | yes | yes (2026-12-04: `vk_chain.o` and `zimage.exe` rebuilt in the live clone, backups `*.prev-vaeattn`, router restarted; through the router a warm 1024 render 9.5 s, decode 1.28 s), 2.55 |
 | Qwen-Image's vision tower and VAE encoder on the chain (`qvt_run`, `qve_encode`, `chain_vae.comp` mode 2; warm edit 14.9 s to 7.1 s) | `main` (2026-12-04) | yes (`307c96f8`) | yes | yes (2026-12-04: `qwenimage.exe` rebuilt, backup `qwenimage.exe.prev-vae`, router restarted; a warm 768 edit 7.2 s through the router), 2.54 |
@@ -917,7 +917,7 @@ Responses API to chat completions, which is all Codex speaks; the fork's `coli l
   decoder caught (the shift, a mid resnet, the mid attention, a shortcut, the SiLU of the last norm, a bias, an up block's resnets, the upsample, the groups, the shortcut's bias,
   the channel order).
 
-### 2.57 The register-blocked int8 GEMM (`main`, 2026-12-05; pushed (fork `b9accc9d`) and deployed: `zimage.exe` and `qwenimage.exe` rebuilt, backups `.prev-qo`, router restarted; a warm 1024x1024 Z-Image render through the router 6.8 s)
+### 2.57 The register-blocked int8 GEMM (`main`, 2026-12-05; pushed (fork `b9accc9d`) and deployed: `zimage.exe` and `qwenimage.exe` rebuilt, then `qwen36.exe` and `gemma4.exe` too (backups `.prev-qo`), router restarted; a warm 1024x1024 Z-Image render through the router 6.8 s)
 
 - **`chain_gemm.comp` constant 1 `QO`** (output tiles a subgroup owns; 0 = the old `8 / subgroups`): the 8 subgroups of a 32-wide device are `GO = 8 / QO` output groups x `GT = 8 / GO` token groups, a subgroup
   holds `QO x TT / GT` accumulators. QO = 2 at TT = 4 is a 2 x 2 tile: 4 shared-memory tile loads for 4 multiplies, the old tile's 5 for 4 (3 for 2 at TT = 2). `QO = 0` keeps every index as before (a subgroup past the 8th still idles).
@@ -928,6 +928,8 @@ Responses API to chat completions, which is all Codex speaks; the fork's `coli l
 - **Held**: `test_vk_chain` runs the int8 and int4 GEMMs at both tiles (QO 0 and 2) over TT 2, 8, 4 and the values that must be ignored, with row counts of one tile, part of one, and past a block (17, 33, 70, 130, 200 rows), on the default and under `COLI_VK_CHAIN_GEMM_QO=0`;
   mutants of the new tile logic (`mut_gemm_qo.py`: token offset, store row, tile stride, group split, tile counts, accumulator index) are caught: 8 of 8, with the baseline passing. The two survivors are equivalent: every subgroup doing all token tiles only repeats the same stores, and one output tile only is the old tile.
 - **The engines**: the Z-Image, Qwen-Image and FLUX.2 chains no longer call `vkc_gemm_tt(2)` (2.56): with this tile four is the best. FLUX.2's step is not measured (both models are uninstalled); it takes the same shader.
+- **Windows build note** (`f1e8d4d2`, pushed): `fuzz-rans`, `fuzz-glm53-worker` and `test-asan` need the ASan/UBSan runtime, which MSYS2's mingw gcc does not ship (`cannot find -lubsan`); they now check for it first and stop with a message
+  (before, `test-asan` ran `make clean` and then failed at the link). Run them on Linux or in the CI. `tests/test_vk_chain` needs `VK=1` (it says so). `kvs ds hd 1024` in `test_vk_chain` did not fail in six full runs (2026-12-05): its data is seeded, the case's error is exactly 0 each time.
 - **Not done**: a 128-input step (half the barriers), and QO = 4 (a 64 x 16 subgroup tile, 5 loads for 4, no better than 2 x 2 on paper).
 
 ### 2.56 Where a diffusion step goes, and the int8 GEMM's tile (`main`, 2026-12-04; pushed (fork `d4e610b4`) and deployed 2026-12-04)

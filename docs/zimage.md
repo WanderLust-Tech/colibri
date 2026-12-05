@@ -72,6 +72,7 @@ loading the weights the first time (the text encoder 5 s, the transformer 14 s);
 | 1024x1024, **device chain** | **3.2 s** | **27 s** | 11.1 s |
 | 1024x1024, device chain, flash attention and the VAE on the device (later; the same card, 8 steps, seed 7) | **2.0 s** | **17.7 s** | **2.4 s** |
 | 1024x1024, the same with the VAE's mid attention on the device too (warm, 2026-12-04) | 0.86 s | 6.9 s | **1.1 s** |
+| 1024x1024, the same with the int8 GEMM's register-blocked tile (warm, 2026-12-05; a warm render through the router 6.8 s) | **0.67 s** | 5.4 s (8 steps) | 1.1 s |
 
 Qwen-Image-2.1 on the same machine, 768x768: CPU 18.3 s a step, device chain 1.04 s a step, VAE 1.8 s (its VAE runs
 on the device; Z-Image's runs there too since the last row of the table above). On the CPU the two are within a fifth of each other; Z-Image's advantage is
