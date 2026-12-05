@@ -261,6 +261,11 @@ Collected in one go; what each rests on is stated, so the next look does not sta
   the catalog, or one to add), a list of the folders with their free space in the dashboard and the extension's menu, and `root` in the install
   request; the model must end up in a folder the router scans, or be added to them.
 
+## J. The settings audit (2026-12-05, not started)
+
+The models' own demos and cards against what is exposed here, in [parameter-audit.md](parameter-audit.md): ACE-Step's shift (default 1 here, 3 in its UI, no dashboard control) and its output loudness, the chat models' sampling defaults and a Qwen3.6 sampler
+(top_k, penalties) that is ignored or refused, the 8192-token ceiling, JoyCaption's extra-options checklist and six missing modes, TTS sampling on the API, Qwen-Image-2.1-Turbo support, prompt enhancement.
+
 ## F. Considered and set aside
 
 - [-] **Streaming the denoising transformer from disk.** It runs every layer on every one of 8-35
